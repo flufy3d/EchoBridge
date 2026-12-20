@@ -81,7 +81,7 @@ ECHOBRIDGE_TTS_REF_TEXT=~/.cache/echobridge/voices/mingyue/reference.txt
 }
 ```
 
-backchannel 与正式 TTS 都使用解析后的 voice id。
+正式 TTS 使用解析后的 voice id（backchannel 已于 PHASE9 Phase 3 删除）。
 
 `GET /voices` 使用与 WebSocket 相同的 Bearer token，返回：
 
@@ -102,7 +102,7 @@ backchannel 与正式 TTS 都使用解析后的 voice id。
   使用默认参考。
 - `Qwen3TTSClient` 继续把 `voice_id` 发给 worker，由 worker 选择 prompt。
 - 缓存 key 是 `(voice, text)`，不同音色不会互相命中。
-- 启动时默认音色的 greeting/backchannel 同步预热；其他音色用后台任务预热，
+- 启动时默认音色的 greeting 同步预热（backchannel 预热已于 PHASE9 Phase 3 删除）；其他音色用后台任务预热，
   不阻塞网关启动。会话选择其他音色时调用 `ensure_warm(voice)`。
 - `close()` 取消后台预热任务。
 - `MockTTS` 按 voice hash 偏移五声音阶，测试里可直接听/比对出不同音色。

@@ -9,7 +9,6 @@ async def test_vllm_rewarm_forces_a_request_despite_the_greeting_cache(tmp_path)
     settings = make_settings(
         tts_backend="vllm",
         tts_url="http://tts.test",
-        backchannel_enabled=False,
     )
     client = VLLMTTSClient(settings, registry)
     calls: list[str] = []

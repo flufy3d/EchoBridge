@@ -6,7 +6,7 @@ sentence every ``ECHOBRIDGE_TTS_KEEPALIVE_S`` seconds keeps the worker warm and
 turns a latent failure into an early, logged probe.  The PCM is discarded.
 
 The probe never runs while a response is in flight and never touches the
-session's first-audio/backchannel metrics: it has no ``ResponseContext`` and
+session's first-audio metrics: it has no ``ResponseContext`` and
 does not go through :class:`~echobridge.pacer.AudioPacer`.
 """
 

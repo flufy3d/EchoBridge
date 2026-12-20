@@ -236,9 +236,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else None
     )
     # Keep one TTS client for the whole gateway: its cache holds the fixed
-    # greeting and the backchannel fillers warmed at startup.  Previously only
-    # the HF qwen3 backend was shared; vLLM sessions each rebuilt an empty
-    # cache, which made "prewarmed" greetings and backchannels ineffective.
+    # greeting warmed at startup.  Previously only the HF qwen3 backend was
+    # shared; vLLM sessions each rebuilt an empty cache, which made
+    # "prewarmed" greetings ineffective.
     shared_tts = make_tts(settings, voice_registry)
 
     def _inprocess_loaded() -> bool:

@@ -183,7 +183,6 @@ template.
 | `ECHOBRIDGE_LLM_BACKEND` | `deepseek` | `deepseek` \| `mock` |
 | `ECHOBRIDGE_LLM_API_KEY` | — | Keep in the env file, never in git |
 | `ECHOBRIDGE_PROMPT_DUMP_DIR` | — | Diagnostic only: dump each exact LLM system prompt |
-| `ECHOBRIDGE_BACKCHANNEL_ENABLED` | `1` | Cached filler before the formal reply |
 
 The full WebSocket protocol and event compatibility guarantees are documented in
 [`docs/CONTEXT.md`](docs/CONTEXT.md) and [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md).
@@ -237,7 +236,7 @@ tokens, env files) is intentionally git-ignored.
 - [x] Streaming Qwen3-ASR adapter and ASR worker
 - [x] Streaming Qwen3-TTS with voice cloning (vLLM-Omni default)
 - [x] LLM provider abstraction (DeepSeek / OpenAI-compatible)
-- [x] Barge-in, cancellation, backchannel
+- [x] Barge-in, cancellation
 - [x] Health/readiness/metrics, systemd watchdog, WSL autostart
 - [x] In-process ASR + process-wide GPU scheduling
 - [x] Single-session vLLM memory slimming

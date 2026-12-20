@@ -6,6 +6,7 @@
 > 受 0.6B 模型本身吞吐限制，未完全达成，PHASE7 给出实测瓶颈与延迟优先配置。
 >
 > 状态：**30/30 轮主机受控基准完成；感知首音达标；正式首音与 ASR final 有明确豁免**。
+> 注（2026-12-20）：backchannel 已于 PHASE9 Phase 3 删除（`scripts/bench_gateway.py` 不再输出 `backchannel_*` / `perceived_*`）；下文 A 感知首音等数字是历史记录，保留不改。此后“感知首音”（perceived）即“正式首音”（formal）。
 > 日期：2026-10-27 22:24–22:30（CET）
 > 范围：真实 Silero VAD + Qwen3-ASR + DeepSeek Flash + Qwen3-TTS（vLLM-Omni），单 WS 会话 30 轮，无播放。
 > 原始数据：`var/bench/phase6.json`、`var/bench/tts_vllm.json`、`var/bench/asr_direct.json`（`var/` 不入库）。

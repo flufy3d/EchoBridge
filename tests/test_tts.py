@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import base64
-import json
 
 from echobridge.tts import MockTTS, VLLMTTSClient
-from tests.helpers import make_settings, make_voice_registry, write_wav
+from tests.helpers import make_settings, make_voice_registry
 
 
 async def _collect(tts, text: str, voice: str) -> bytes:
@@ -67,29 +66,10 @@ async def test_mock_tts_produces_distinct_tones_per_voice(tmp_path):
         assert default and xixi and nuonuo
         assert len({default, xixi, nuonuo}) == 3
 
-        # Unknown voice resolves to the default tone; cached() uses the same
-        # resolution so backchannel audio cannot leak another voice's cache.
+        # Unknown voice resolves to the default tone.
         assert await _collect(tts, "你好呀，溟月", "unknown_voice") == default
-        assert tts.cached("嗯～", "unknown_voice") == tts.cached(
-            "嗯～", registry.default_id
-        )
     finally:
         await tts.close()
-
-
-async def test_vllm_cached_uses_default_for_empty_voice(tmp_path):
-    registry = make_voice_registry(tmp_path)
-    settings = make_settings(
-        tts_backend="vllm",
-        tts_url="http://127.0.0.1:9",
-        tts_voice_dir=str(tmp_path),
-    )
-    client = VLLMTTSClient(settings, registry)
-    try:
-        assert client.cached("你好", "") is None
-        assert client.cached("你好", "unknown_voice") is None
-    finally:
-        await client.close()
 
 
 async def test_vllm_pinned_entry_bypasses_lru_and_http(tmp_path):
@@ -102,66 +82,8 @@ async def test_vllm_pinned_entry_bypasses_lru_and_http(tmp_path):
     client = VLLMTTSClient(settings, registry)
     try:
         pcm = b"\x00\x01" * 4800
-        client._backchannel_cache[(registry.default_id, "你好")] = pcm
+        client._pinned[(registry.default_id, "你好")] = pcm
         assert await _collect(client, "你好", registry.default_id) == pcm
-    finally:
-        await client.close()
-
-
-async def test_backchannel_clips_are_pinned_without_synthesis(tmp_path):
-    registry = make_voice_registry(tmp_path)
-    clip_dir = tmp_path / "backchannel" / "mingyue_v1"
-    write_wav(clip_dir / "think.wav", sample_rate=24_000, duration_ms=400)
-    (clip_dir / "clips.json").write_text(
-        json.dumps({"我想想～": "think.wav", "unused": "missing.wav"}),
-        encoding="utf-8",
-    )
-    settings = make_settings(
-        tts_backend="vllm",
-        tts_url="http://127.0.0.1:9",
-        tts_voice_dir=str(tmp_path),
-        backchannel_phrases=("我想想～", "这个嘛～"),
-    )
-    client = VLLMTTSClient(settings, registry)
-    try:
-        clip = client.cached("我想想～", "mingyue_v1")
-        assert clip is not None and len(clip) > 0
-        # Phrases without a clip, and other voices, still go through TTS.
-        assert client.cached("这个嘛～", "mingyue_v1") is None
-        assert client.cached("我想想～", "mingyue_xixi_v1") is None
-
-        synthesized: list[str] = []
-
-        async def fake_prefetch(text: str, voice: str) -> bytes:
-            synthesized.append(text)
-            return b"\x00\x01" * 100
-
-        client._prefetch = fake_prefetch  # type: ignore[method-assign]
-        await client.ensure_warm("mingyue_v1")
-        assert "我想想～" not in synthesized
-        assert "这个嘛～" in synthesized
-        assert client.cached("我想想～", "mingyue_v1") == clip
-    finally:
-        await client.close()
-
-
-async def test_backchannel_clips_ignored_when_disabled(tmp_path):
-    registry = make_voice_registry(tmp_path)
-    clip_dir = tmp_path / "backchannel" / "mingyue_v1"
-    write_wav(clip_dir / "think.wav", sample_rate=24_000, duration_ms=400)
-    (clip_dir / "clips.json").write_text(
-        json.dumps({"我想想～": "think.wav"}), encoding="utf-8"
-    )
-    settings = make_settings(
-        tts_backend="vllm",
-        tts_url="http://127.0.0.1:9",
-        tts_voice_dir=str(tmp_path),
-        backchannel_enabled=False,
-        backchannel_phrases=("我想想～",),
-    )
-    client = VLLMTTSClient(settings, registry)
-    try:
-        assert client.cached("我想想～", "mingyue_v1") is None
     finally:
         await client.close()
 

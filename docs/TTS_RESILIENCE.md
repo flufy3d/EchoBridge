@@ -102,8 +102,8 @@ unit 现在使用 `RestartSec=2`、`StartLimitIntervalSec=600` 和
 只在没有活跃 response、且距上次合成超过间隔时，合成一句 `我在呢。` 并丢弃
 PCM。不要改成单字 `嗯。`：实测 Qwen3-TTS 对该输入可能不输出 codec EOS，
 最终撞上 192-token 上限（`Qwen3TTSCodecLimitError`），keepalive 会误报失败。
-它不经过 pacer，也不带 `ResponseContext`，因此不会污染 first_audio /
-backchannel 指标。失败只在状态从成功转为失败时记一次 warning，恢复时记一次
+它不经过 pacer，也不带 `ResponseContext`，因此不会污染 first_audio
+指标（backchannel 已于 PHASE9 Phase 3 删除）。失败只在状态从成功转为失败时记一次 warning，恢复时记一次
 info。
 
 如果 worker 在半夜已经坏了，keepalive 会在下一次探测时发现并让 supervisor

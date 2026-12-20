@@ -35,7 +35,6 @@ class SequenceASR:
 
 def duplex_settings(**overrides) -> Settings:
     base = dict(
-        backchannel_enabled=False,
         tts_first_chunk_ms=1,
         # Long enough that the greeting response is still active while the
         # test injects barge-in audio.

@@ -4,6 +4,8 @@
 日期：2026-10-27
 范围：VoiceClient 接口、Doubao/EchoBridge 双后端、独立配置、自动回退、设置页、试听、10 次切换验收、智能 backchannel。
 
+> 注（2026-12-20）：backchannel 已于 PHASE9 Phase 3 删除（网关不再发送 `response.backchannel`，`ECHOBRIDGE_BACKCHANNEL_*` 不再读取）；本文 §4、§5 的数字是历史记录，保留不改。此后“感知首音”（perceived）即“正式首音”（formal）。
+
 ## 1. 设备端架构
 
 ```text

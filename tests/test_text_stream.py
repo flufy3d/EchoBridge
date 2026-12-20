@@ -110,9 +110,6 @@ class RecordingTTS:
         self.texts.append(text)
         yield b"\x00\x00" * 2400
 
-    def cached(self, text: str, voice_id: str) -> bytes | None:
-        return None
-
     async def warmup(self) -> None:
         return None
 

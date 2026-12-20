@@ -179,7 +179,7 @@ App 只读这些字段；额外字段会被忽略。
 | `response.function_call_arguments.done` | `items[]`：`call_id`（回退 `id`）、`name`、`arguments` | THINKING；并行执行工具；把所有结果合并成一个 `conversation.item.create` | 多个调用必须放同一个 `items` 数组一次性发 |
 | `response.done` | 无 | 清抑制；有 pending tool → THINKING；否则 LISTENING | 必须在 audio.done 之后；每个 response 恰好一次 |
 | `response.canceled` | 无 | flush 播放；清 reply/pending tools；LISTENING | 收到 cancel 后 <300 ms 发；此后不得再发旧 generation 音频 |
-| `response.backchannel` | `response_id`/`sound_id`/`delta`/`format` | 独立 AudioTrack 播放“嗯～”；正式音频 started 时 120 ms 淡出 | 仅 EchoBridge；独立于正式 response/pacer，每轮最多 1 条；不参与 text/audio 状态机 |
+| `response.backchannel` | — | 已于 PHASE9 Phase 3 删除：网关不再发送；App 的独立播放器容忍其缺席 | 原为仅 EchoBridge 的“嗯～”填充音（每轮最多 1 条，不参与 text/audio 状态机） |
 | `error` | `error.message`，回退 `error.toString()`，再回退顶层 `message` | **终止会话**：ERROR、关 socket、上层重试 | 只用于致命错误；不要用 error 表达“没听清” |
 | `session.closed` | 无 | 关 socket、IDLE | 关闭前发；`disconnect()` 最多等 1 s |
 

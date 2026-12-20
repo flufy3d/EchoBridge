@@ -32,11 +32,10 @@ from pathlib import Path
 from typing import Any
 
 from ._qwen_compat import ensure_torchaudio_stub
-from .audio import trim_silence_pcm16
 from .config import Settings
 from .gpu import PRIORITY_TTS, get_gpu_scheduler
 from .logging import get_logger
-from .tts import GREETING, load_backchannel_clips
+from .tts import GREETING
 from .voices import VoiceRegistry, load_voice_registry
 
 logger = get_logger("echobridge.tts_inprocess")
@@ -120,12 +119,8 @@ class InProcessQwen3TTS:
         self._cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._cache_max = 8
         self.last_synthesis_at = 0.0
-        self._backchannel_cache: dict[tuple[str, str], bytes] = (
-            load_backchannel_clips(settings, self._registry)
-        )
-        self._backchannel_phrases = (
-            settings.backchannel_phrases if settings.backchannel_enabled else ()
-        )
+        # Per-voice fixed greeting PCM, kept outside the reply LRU.
+        self._pinned: dict[tuple[str, str], bytes] = {}
         self._warmed: set[str] = set()
         self._warm_tasks: set[asyncio.Task[None]] = set()
 
@@ -538,7 +533,7 @@ class InProcessQwen3TTS:
             return
         voice = self._registry.resolve(voice_id)[0].id
         key = (voice, text)
-        pinned = self._backchannel_cache.get(key)
+        pinned = self._pinned.get(key)
         if pinned is not None:
             for chunk in _blocks(pinned):
                 yield chunk
@@ -615,53 +610,11 @@ class InProcessQwen3TTS:
             while len(self._cache) > self._cache_max:
                 self._cache.popitem(last=False)
 
-    def cached(self, text: str, voice_id: str) -> bytes | None:
-        key = (self._registry.resolve(voice_id)[0].id, text.strip())
-        pinned = self._backchannel_cache.get(key)
-        if pinned is not None:
-            return pinned
-        return self._cache.get(key)
-
     async def _prefetch(self, text: str, voice: str) -> bytes:
         collected = bytearray()
         async for chunk in self.synthesize(text, voice, 0):
             collected.extend(chunk)
         return bytes(collected)
-
-    async def _warm_phrase(self, voice: str, phrase: str) -> None:
-        if (voice, phrase) in self._backchannel_cache:
-            return
-        try:
-            pcm = trim_silence_pcm16(await self._prefetch(phrase, voice))
-            if pcm:
-                self._backchannel_cache[(voice, phrase)] = pcm
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "inprocess tts backchannel prewarm failed voice=%s phrase=%r: %s",
-                voice,
-                phrase,
-                exc,
-            )
-
-    def _schedule_phrase_warm(self, voice: str) -> None:
-        async def warm_all() -> None:
-            for phrase in self._backchannel_phrases:
-                if (voice, phrase) in self._backchannel_cache:
-                    continue
-                await self._warm_phrase(voice, phrase)
-
-        if all(
-            (voice, phrase) in self._backchannel_cache
-            for phrase in self._backchannel_phrases
-        ):
-            return
-        task = asyncio.create_task(
-            warm_all(), name=f"tts-warm-{voice}-{len(self._warm_tasks)}"
-        )
-        self._warm_tasks.add(task)
-        task.add_done_callback(self._warm_tasks.discard)
 
     async def _warm_voice(self, voice: str) -> None:
         voice = self._registry.resolve(voice)[0].id
@@ -670,15 +623,12 @@ class InProcessQwen3TTS:
         try:
             pcm = await self._prefetch(GREETING, voice)
             if pcm:
-                self._backchannel_cache[(voice, GREETING)] = pcm
+                self._pinned[(voice, GREETING)] = pcm
         except Exception as exc:
             logger.warning(
                 "inprocess tts greeting prewarm failed voice=%s: %s", voice, exc
             )
         self._warmed.add(voice)
-        # Backchannels are background work: the scheduler gives ASR priority,
-        # and the first turn must not wait for five extra HF generations.
-        self._schedule_phrase_warm(voice)
 
     async def warmup(self) -> None:
         await self._ensure_loaded()
@@ -694,12 +644,12 @@ class InProcessQwen3TTS:
         """Force one real synthesis after a worker/model reload."""
         voice = self._registry.resolve(voice_id)[0].id
         self._cache.pop((voice, GREETING), None)
-        self._backchannel_cache.pop((voice, GREETING), None)
+        self._pinned.pop((voice, GREETING), None)
         await self._ensure_loaded()
         await self._ensure_prompt(voice)
         pcm = await self._prefetch(GREETING, voice)
         if pcm:
-            self._backchannel_cache[(voice, GREETING)] = pcm
+            self._pinned[(voice, GREETING)] = pcm
         self._warmed.add(voice)
 
     def health(self) -> dict[str, object]:

@@ -103,7 +103,7 @@
 ```
 
 瘦身后 5 句 TTS（3 次/句，未播放；gateway + 进程内 ASR 已驻留，vLLM 已完成
-greeting/backchannel warmup）：
+greeting/backchannel warmup；backchannel 已于 PHASE9 Phase 3 删除）：
 
 ```text
 文本                                    音频    首包p50  首包max  RTF p50

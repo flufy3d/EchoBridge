@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import time
 import zlib
@@ -23,7 +22,6 @@ from .audio import (
     load_wav_mono_24k,
     silence_pcm16,
     tone_pcm16,
-    trim_silence_pcm16,
 )
 from .config import Settings
 from .logging import get_logger
@@ -53,66 +51,10 @@ class TtsUnavailableError(RuntimeError):
         self.text = text
 
 
-def load_backchannel_clips(
-    settings: Settings, registry: VoiceRegistry
-) -> dict[tuple[str, str], bytes]:
-    """Load hand-picked backchannel recordings, keyed by (voice_id, phrase).
-
-    Layout: ``<clip_dir>/<voice_id>/clips.json`` mapping phrase -> WAV path
-    (relative to that file).  Only configured phrases are loaded; anything
-    missing or unreadable falls back to TTS synthesis at warmup.
-    """
-    if not settings.backchannel_enabled or not settings.backchannel_phrases:
-        return {}
-    root = Path(
-        os.path.expanduser(
-            settings.backchannel_clip_dir
-            or os.path.join(settings.tts_voice_dir, "backchannel")
-        )
-    )
-    clips: dict[tuple[str, str], bytes] = {}
-    for spec in registry.voices:
-        manifest = root / spec.id / "clips.json"
-        if not manifest.is_file():
-            continue
-        try:
-            entries = json.loads(manifest.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("backchannel clips unreadable %s: %s", manifest, exc)
-            continue
-        if not isinstance(entries, dict):
-            logger.warning("backchannel clips must be an object: %s", manifest)
-            continue
-        for phrase in settings.backchannel_phrases:
-            name = entries.get(phrase)
-            if not isinstance(name, str) or not name:
-                continue
-            try:
-                pcm = trim_silence_pcm16(load_wav_mono_24k(manifest.parent / name))
-            except Exception as exc:
-                logger.warning(
-                    "backchannel clip failed voice=%s phrase=%r: %s",
-                    spec.id,
-                    phrase,
-                    exc,
-                )
-                continue
-            if pcm:
-                clips[(spec.id, phrase)] = pcm
-        logger.info(
-            "backchannel clips voice=%s loaded=%d",
-            spec.id,
-            sum(1 for voice, _ in clips if voice == spec.id),
-        )
-    return clips
-
-
 class TTSBackend(Protocol):
     def synthesize(
         self, text: str, voice_id: str, generation: int
     ) -> AsyncIterator[bytes]: ...
-
-    def cached(self, text: str, voice_id: str) -> bytes | None: ...
 
     async def warmup(self) -> None: ...
 
@@ -165,17 +107,6 @@ class MockTTS:
             if chunk:
                 yield chunk
 
-    def cached(self, text: str, voice_id: str) -> bytes | None:
-        if not text.strip():
-            return None
-        # Mock TTS has no model latency; synthesizing a short filler is cheap.
-        return tone_pcm16(
-            text,
-            sample_rate=24_000,
-            char_ms=self._settings.tts_tone_char_ms,
-            note_offset=self._note_offset(voice_id),
-        )
-
     async def warmup(self) -> None:
         return None
 
@@ -197,17 +128,13 @@ class Qwen3TTSClient:
     ) -> None:
         self._registry = registry or load_voice_registry(settings)
         self._voice_id = self._registry.default_id
-        self._backchannel_phrases = (
-            settings.backchannel_phrases if settings.backchannel_enabled else ()
-        )
         self._client = httpx.AsyncClient(
             base_url=settings.tts_url,
             timeout=httpx.Timeout(settings.tts_timeout_s, connect=2.0),
         )
         self._cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
-        self._backchannel_cache: dict[tuple[str, str], bytes] = (
-            load_backchannel_clips(settings, self._registry)
-        )
+        # Per-voice fixed greeting PCM, kept outside the reply LRU.
+        self._pinned: dict[tuple[str, str], bytes] = {}
         self._cache_max = 8
         self.last_synthesis_at = 0.0
         self._warm_locks = {
@@ -218,11 +145,6 @@ class Qwen3TTSClient:
 
     def _resolve_voice(self, voice_id: str | None) -> str:
         return self._registry.resolve(voice_id)[0].id
-
-    def cached(self, text: str, voice_id: str) -> bytes | None:
-        key = (self._resolve_voice(voice_id), text.strip())
-        pinned = self._backchannel_cache.get(key)
-        return pinned if pinned is not None else self._cache.get(key)
 
     async def _fetch(
         self, text: str, voice: str, generation: int = 0, *, cache: bool = True
@@ -275,7 +197,7 @@ class Qwen3TTSClient:
                 yield chunk
 
     async def keepalive(self, voice_id: str) -> None:
-        """Probe the worker without touching the reply/backchannel caches."""
+        """Probe the worker without touching the reply/greeting caches."""
         await self._fetch(KEEPALIVE_TEXT, voice_id, cache=False)
 
     async def _warm_voice(self, voice: str) -> None:
@@ -289,23 +211,9 @@ class Qwen3TTSClient:
             try:
                 pcm = await self._fetch(GREETING, voice)
                 if pcm:
-                    self._backchannel_cache[(voice, GREETING)] = pcm
+                    self._pinned[(voice, GREETING)] = pcm
             except Exception as exc:
                 logger.warning("TTS greeting prewarm failed voice=%s: %s", voice, exc)
-            for phrase in self._backchannel_phrases:
-                if (voice, phrase) in self._backchannel_cache:
-                    continue  # hand-picked clip
-                try:
-                    pcm = trim_silence_pcm16(await self._fetch(phrase, voice))
-                    if pcm:
-                        self._backchannel_cache[(voice, phrase)] = pcm
-                except Exception as exc:
-                    logger.warning(
-                        "TTS backchannel prewarm failed voice=%s phrase=%r: %s",
-                        voice,
-                        phrase,
-                        exc,
-                    )
             self._warmed.add(voice)
 
     def _schedule_background_warm(self) -> None:
@@ -335,10 +243,10 @@ class Qwen3TTSClient:
         voice = self._resolve_voice(voice_id)
         key = (voice, GREETING)
         self._cache.pop(key, None)
-        self._backchannel_cache.pop(key, None)
+        self._pinned.pop(key, None)
         pcm = await self._fetch(GREETING, voice)
         if pcm:
-            self._backchannel_cache[key] = pcm
+            self._pinned[key] = pcm
         self._warmed.add(voice)
 
     async def close(self) -> None:
@@ -364,9 +272,6 @@ class VLLMTTSClient:
     ) -> None:
         self._registry = registry or load_voice_registry(settings)
         self._voice_id = self._registry.default_id
-        self._backchannel_phrases = (
-            settings.backchannel_phrases if settings.backchannel_enabled else ()
-        )
         self._voice_refs: dict[str, tuple[str, str]] = {}
         for spec in self._registry.voices:
             try:
@@ -388,9 +293,8 @@ class VLLMTTSClient:
         )
         self._api_key = settings.tts_api_key
         self._cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
-        self._backchannel_cache: dict[tuple[str, str], bytes] = (
-            load_backchannel_clips(settings, self._registry)
-        )
+        # Per-voice fixed greeting PCM, kept outside the reply LRU.
+        self._pinned: dict[tuple[str, str], bytes] = {}
         self._cache_max = 8
         self.last_synthesis_at = 0.0
         self._warm_locks = {
@@ -472,10 +376,10 @@ class VLLMTTSClient:
             return
         voice = self._resolve_voice(voice_id)
         key = (voice, text)
-        # Pinned greeting/backchannel entries must survive the 8-entry reply
+        # Pinned greeting entries must survive the 8-entry reply
         # LRU.  Checking only ``_cache`` let a long conversation evict the
         # greeting from the LRU and re-synthesise it on the next connection.
-        pinned = self._backchannel_cache.get(key)
+        pinned = self._pinned.get(key)
         if pinned is not None:
             for offset in range(0, len(pinned), 4800):
                 yield pinned[offset : offset + 4800]
@@ -503,11 +407,6 @@ class VLLMTTSClient:
         voice = self._resolve_voice(voice_id)
         async for _ in self._stream(KEEPALIVE_TEXT, voice):
             pass
-
-    def cached(self, text: str, voice_id: str) -> bytes | None:
-        key = (self._resolve_voice(voice_id), text.strip())
-        pinned = self._backchannel_cache.get(key)
-        return pinned if pinned is not None else self._cache.get(key)
 
     async def _prefetch(self, text: str, voice: str) -> bytes:
         voice = self._resolve_voice(voice)
@@ -543,23 +442,9 @@ class VLLMTTSClient:
                 if pcm:
                     # Pin the greeting so the 8-entry LRU for real replies
                     # cannot evict it after a few turns.
-                    self._backchannel_cache[(voice, GREETING)] = pcm
+                    self._pinned[(voice, GREETING)] = pcm
             except Exception as exc:
                 logger.warning("TTS greeting prewarm failed voice=%s: %s", voice, exc)
-            for phrase in self._backchannel_phrases:
-                if (voice, phrase) in self._backchannel_cache:
-                    continue  # hand-picked clip
-                try:
-                    pcm = trim_silence_pcm16(await self._prefetch(phrase, voice))
-                    if pcm:
-                        self._backchannel_cache[(voice, phrase)] = pcm
-                except Exception as exc:
-                    logger.warning(
-                        "TTS backchannel prewarm failed voice=%s phrase=%r: %s",
-                        voice,
-                        phrase,
-                        exc,
-                    )
             self._warmed.add(voice)
 
     def _schedule_background_warm(self) -> None:
@@ -591,7 +476,7 @@ class VLLMTTSClient:
             collected.extend(chunk)
         pcm = bytes(collected)
         if pcm:
-            self._backchannel_cache[(voice, GREETING)] = pcm
+            self._pinned[(voice, GREETING)] = pcm
             self._cache[(voice, GREETING)] = pcm
             self._cache.move_to_end((voice, GREETING))
             while len(self._cache) > self._cache_max:

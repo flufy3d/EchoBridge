@@ -4,7 +4,6 @@
 Measures the same client-side points as the Android app:
   * last speech frame -> transcription.completed (endpoint + ASR)
   * transcription.completed -> first formal audio delta
-  * transcription.completed -> first perceived audio (backchannel or formal)
   * response.cancel -> response.canceled
 
 This is not a 1 h/24 h soak.  It is the short acceptance run described in
@@ -206,7 +205,6 @@ class TurnRecorder:
         self.t_started = 0.0
         self.t_first_text = 0.0
         self.t_first_audio = 0.0
-        self.t_backchannel = 0.0
         self.t_done = 0.0
         self.response_id = ""
         self.done = asyncio.Event()
@@ -238,8 +236,6 @@ class TurnRecorder:
                     self.done.set()
                 elif kind == "response.output_text.delta":
                     self.t_first_text = self.t_first_text or now
-                elif kind == "response.backchannel":
-                    self.t_backchannel = self.t_backchannel or now
                 elif kind == "response.output_audio.started":
                     self.t_first_audio = self.t_first_audio or now
                 elif kind == "response.output_audio.delta":
@@ -301,9 +297,6 @@ class TurnRecorder:
             return round((value - self.t_completed) * 1000.0, 1)
 
         formal = after_asr(self.t_first_audio)
-        backchannel = after_asr(self.t_backchannel)
-        perceived_candidates = [value for value in (backchannel, formal) if value is not None]
-        perceived = min(perceived_candidates) if perceived_candidates else None
         stall_ms, gap_max_ms = audio_continuity(self.audio_arrivals)
         return {
             "transcript_chars": self.transcript_chars,
@@ -319,8 +312,6 @@ class TurnRecorder:
             else None,
             "first_text_after_asr_ms": after_asr(self.t_first_text),
             "first_audio_after_asr_ms": formal,
-            "backchannel_after_asr_ms": backchannel,
-            "perceived_after_asr_ms": perceived,
             "total_ms": round((self.t_done - self.t_speech_end) * 1000.0, 1)
             if self.t_done and self.t_speech_end
             else None,
@@ -572,7 +563,6 @@ async def run(args: argparse.Namespace) -> int:
                     f"{index + 1:02d}/{args.turns} {name} "
                     f"asr={result['asr_final_from_speech_ms']} ms "
                     f"formal={result['first_audio_after_asr_ms']} ms "
-                    f"perceived={result['perceived_after_asr_ms']} ms "
                     f"total={result['total_ms']} ms"
                 )
             except Exception as exc:
@@ -621,12 +611,6 @@ async def run(args: argparse.Namespace) -> int:
         "first_audio_after_asr_ms": stats(
             [turn.get("first_audio_after_asr_ms") for turn in ok_turns]
         ),
-        "backchannel_after_asr_ms": stats(
-            [turn.get("backchannel_after_asr_ms") for turn in ok_turns]
-        ),
-        "perceived_after_asr_ms": stats(
-            [turn.get("perceived_after_asr_ms") for turn in ok_turns]
-        ),
         "total_ms": stats([turn.get("total_ms") for turn in ok_turns]),
         "audio_stall_ms": stats([turn.get("audio_stall_ms") for turn in ok_turns]),
         "audio_gap_max_ms": stats(
@@ -639,14 +623,6 @@ async def run(args: argparse.Namespace) -> int:
                 for turn in ok_turns
                 if turn.get("asr_after_endpoint_est_ms") is not None
                 and turn.get("first_audio_after_asr_ms") is not None
-            ]
-        ),
-        "endpoint_to_perceived_audio_ms": stats(
-            [
-                turn["asr_after_endpoint_est_ms"] + turn["perceived_after_asr_ms"]
-                for turn in ok_turns
-                if turn.get("asr_after_endpoint_est_ms") is not None
-                and turn.get("perceived_after_asr_ms") is not None
             ]
         ),
         "speech_end_to_formal_audio_ms": stats(

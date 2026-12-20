@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import random
 import time
 import uuid
 import wave
@@ -134,12 +133,8 @@ class Session:
         self._spec_llm_text = ""
         self._turn_spec_llm: SpeculativeLLM | None = None
         self._llm_warm_task: asyncio.Task | None = None
-        self._backchannel_task: asyncio.Task[None] | None = None
-        self._last_backchannel = ""
-        self._backchannel_sent_this_turn = False
         self._turn_started_at: float | None = None
         self._first_audio_generation = 0
-        self._backchannel_sent_generation = 0
         self._llm = MockLLM(settings.llm_char_delay_ms)
         if llm is not None:
             self._deepseek = llm
@@ -988,11 +983,9 @@ class Session:
         if self._response_active:
             await self._cancel_active(send_canceled=True, reason="new_turn")
         self._turn_started_at = time.perf_counter()
-        self._backchannel_sent_this_turn = False
         ctx = self._begin_response()
         self._history.append({"role": "user", "content": transcript})
         self._trim_history()
-        self._schedule_backchannel(ctx)
         runner = self._run_deepseek_turn if self._deepseek is not None else self._run_turn
         if spec_llm is not None and self._deepseek is not None:
             self._turn_spec_llm = spec_llm
@@ -1010,83 +1003,6 @@ class Session:
         self._response_task = asyncio.create_task(
             self._run_greeting(ctx, text), name=f"greeting-{ctx.response_id}"
         )
-
-    def _schedule_backchannel(self, ctx: protocol.ResponseContext) -> None:
-        self._cancel_backchannel()
-        if not self._settings.backchannel_enabled:
-            return
-        if not self._settings.backchannel_phrases:
-            return
-        if self._backchannel_sent_this_turn:
-            return
-        self._backchannel_task = asyncio.create_task(
-            self._run_backchannel(ctx), name=f"backchannel-{ctx.response_id}"
-        )
-        self._backchannel_task.add_done_callback(self._consume_task_exception)
-
-    def _cancel_backchannel(self) -> None:
-        task = self._backchannel_task
-        self._backchannel_task = None
-        if task is not None and not task.done():
-            task.cancel()
-
-    async def _run_backchannel(self, ctx: protocol.ResponseContext) -> None:
-        try:
-            if self._turn_started_at is None:
-                return
-            delay = max(0, self._settings.backchannel_delay_ms) / 1000.0
-            remaining = self._turn_started_at + delay - time.perf_counter()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-            if (
-                self._closed
-                or ctx.generation != self._generation
-                or not self._response_active
-            ):
-                return
-            if self._first_audio_generation == ctx.generation:
-                return
-            phrase = self._pick_backchannel()
-            pcm = self._tts.cached(phrase, self._voice)
-            if not pcm:
-                logger.info(
-                    "backchannel cache miss response=%s sound=%s",
-                    ctx.response_id,
-                    phrase,
-                )
-                return
-            # Re-check after the (sync) cache lookup.  TTS may have produced
-            # its first chunk while this task was scheduled.
-            if self._first_audio_generation == ctx.generation:
-                return
-            elapsed_ms = (
-                (time.perf_counter() - self._turn_started_at) * 1000.0
-                if self._turn_started_at is not None
-                else -1.0
-            )
-            if await self._send(protocol.backchannel(ctx, phrase, pcm), ctx=ctx):
-                self._backchannel_sent_generation = ctx.generation
-                self._backchannel_sent_this_turn = True
-                self._last_backchannel = phrase
-                logger.info(
-                    "backchannel sent response=%s sound=%s after_asr_ms=%.1f bytes=%d",
-                    ctx.response_id,
-                    phrase,
-                    elapsed_ms,
-                    len(pcm),
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("backchannel failed response=%s", ctx.response_id)
-
-    def _pick_backchannel(self) -> str:
-        phrases = [
-            p for p in self._settings.backchannel_phrases if p != self._last_backchannel
-        ]
-        if not phrases:
-            phrases = list(self._settings.backchannel_phrases)
-        return random.choice(phrases)
 
     def _reset_vad_at_response_boundary(self) -> None:
         """Reset VAD only for half-duplex clients.
@@ -1381,7 +1297,6 @@ class Session:
                         return
                     await self._send(protocol.response_done(ctx, "tool_calls"), ctx=ctx)
                     ctx = self._begin_response()
-                    self._schedule_backchannel(ctx)
                     continue
                 if text:
                     self._append_assistant(text, [])
@@ -1541,10 +1456,9 @@ class Session:
             return
         elapsed_ms = (time.perf_counter() - self._turn_started_at) * 1000.0
         logger.info(
-            "tts first chunk formal response=%s after_asr_ms=%.1f backchannel=%s",
+            "tts first chunk formal response=%s after_asr_ms=%.1f",
             ctx.response_id,
             elapsed_ms,
-            "1" if self._backchannel_sent_generation == ctx.generation else "0",
         )
 
     async def _cancel_active(
@@ -1559,7 +1473,6 @@ class Session:
             # Idempotent: a second cancel (app + gateway racing) must not emit
             # response.canceled again or disturb a preserved VAD segment.
             return None
-        self._cancel_backchannel()
         spec = self._turn_spec_llm
         self._turn_spec_llm = None
         if spec is not None:
@@ -1604,7 +1517,6 @@ class Session:
         return old
 
     def _finish_response(self, ctx: protocol.ResponseContext) -> None:
-        self._cancel_backchannel()
         spec = self._turn_spec_llm
         self._turn_spec_llm = None
         if spec is not None:

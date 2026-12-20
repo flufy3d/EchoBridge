@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from echobridge.text import is_stop_command
-from tests.helpers import make_settings
 from tests.test_session import speak_and_endpoint, start_session, stop_session
 
 
@@ -15,10 +14,7 @@ def test_stop_command_detection():
 
 
 async def test_stop_command_does_not_start_a_turn():
-    settings = make_settings(backchannel_enabled=True, backchannel_delay_ms=50)
-    ws, session, task = await start_session(
-        mock_asr_text="停一下", settings=settings
-    )
+    ws, session, task = await start_session(mock_asr_text="停一下")
     try:
         await speak_and_endpoint(ws)
         await ws.wait_for_type("conversation.item.input_audio_transcription.completed")
@@ -26,6 +22,5 @@ async def test_stop_command_does_not_start_a_turn():
         assert done["status"] == "stopped"
         assert not ws.events("response.output_text.delta")
         assert not ws.events("response.output_audio.started")
-        assert not ws.events("response.backchannel")
     finally:
         await stop_session(ws, session, task)

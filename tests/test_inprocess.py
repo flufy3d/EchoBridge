@@ -33,7 +33,6 @@ def test_make_tts_selects_inprocess_without_loading(tmp_path):
     backend = make_tts(settings, registry)
     assert backend.backend == "inprocess"
     assert backend.health()["ok"] is False
-    assert backend.cached("你好", "unknown_voice") is None
 
 
 async def test_gpu_scheduler_prioritises_asr_over_tts():

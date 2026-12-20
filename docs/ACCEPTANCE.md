@@ -4,6 +4,7 @@
 > 主机：`360W-PC-03`（Windows 11 + WSL2 Ubuntu 26.04，RTX 3070 8 GB）
 > 设备：X10A，`100.83.39.115:5555`
 > 提交：`phase 6: deployment + benchmark`
+> 注（2026-12-20）：backchannel 已于 PHASE9 Phase 3 删除；下文含 backchannel 的数字是历史记录，保留不改。此后“感知首音”（perceived）即“正式首音”（formal）。
 > 结论：**通过（带明确豁免）**。部署、WSS、watchdog、单会话、监控、30 轮真实基准、打断与回退链路已验收；1 h/24 h 长稳、ASR <500 ms、设备正式答复长尾列为豁免，按日常使用继续观察。
 
 ## 1. 部署

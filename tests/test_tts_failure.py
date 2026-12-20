@@ -36,9 +36,6 @@ class FailingTTS:
         if self.calls <= self.failures:
             raise TtsUnavailableError("mock TTS worker is down")
 
-    def cached(self, text: str, voice_id: str) -> bytes | None:
-        return None
-
     async def warmup(self) -> None:
         return None
 
