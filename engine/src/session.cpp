@@ -7,11 +7,12 @@
 //              Session::mu); the turn-thread join in begin_turn and in shutdown (without Session::mu);
 //              ws.close() inside close()/close_transport() and a ws.send() to a peer that stopped reading
 //              (the two bounded "session is ending" cases, ≤ 5 s each, under Session::mu)
-//   turn       LlmStream::next (without Session::mu); Pacer::finish_hop (without Session::mu); the tool
-//              wait (tool_cv_.wait_until releases Session::mu); ws.send under Session::mu (≤ 5 s, as above)
+//   turn       Preempt::generate, without Session::mu, bounded by kPreemptDeadlineMs after t_completed plus
+//              one llama call (Phase 4, hop 0 of a voice turn; it waits on Preempt::mu, an engine compute
+//              lock outside the session lock order, preempt.h); LlmStream::next (without Session::mu);
+//              Pacer::finish_hop (without Session::mu); the tool wait (tool_cv_.wait_until releases
+//              Session::mu); ws.send under Session::mu (≤ 5 s, as above)
 //   pacer      the sink's ws.send under Session::mu (≤ 5 s); never holds Pacer::mu while sending
-//   LlmStream  speculative_body takes Session::mu for bounded work, before the request mutex
-//   ASR worker on_early_result: leaf locks only (holder_mu, streams_mu), never blocks
 //   slot users DeviceSlot::acquire / close_active: the old session's close() under slot_mu (≤ 5 s)
 
 #include "session.h"
@@ -20,6 +21,7 @@
 
 #include <cpp-httplib/httplib.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <iterator>
@@ -176,6 +178,57 @@ Clock::duration seconds_to_duration(double s) {
 
 unsigned long long ull(uint64_t v) {
     return (unsigned long long) v;
+}
+
+// ---- Phase 4 log helpers (phase4_interfaces.md §9.1-9.2) ----
+
+constexpr size_t kLogListMax = 32;  // lists print at most 32 entries, then ",+N"
+const std::string kNoPhrase;        // hops >= 1 and turns without a phrase
+
+double ms_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// t - t0 in ms, or -1.0 for a time that did not happen (§3 "Clock")
+double ms_from(Clock::time_point t0, const std::optional<Clock::time_point> & t) {
+    return t ? ms_between(t0, *t) : -1.0;
+}
+
+// "a,b,c" (at most kLogListMax entries, then ",+N"), or "-" when empty
+std::string int_list(const std::vector<int> & v) {
+    if (v.empty()) {
+        return "-";
+    }
+    std::string out;
+    const size_t n = std::min(v.size(), kLogListMax);
+    for (size_t i = 0; i < n; ++i) {
+        if (i) {
+            out += ',';
+        }
+        out += std::to_string(v[i]);
+    }
+    if (v.size() > n) {
+        out += ",+" + std::to_string(v.size() - n);
+    }
+    return out;
+}
+
+// "start_ms:len_ms:frame" triples (%.0f:%.0f:%d, start from t0), list rule as int_list
+std::string hole_list(const std::vector<FrameHole> & v, Clock::time_point t0) {
+    if (v.empty()) {
+        return "-";
+    }
+    std::string out;
+    const size_t n = std::min(v.size(), kLogListMax);
+    char buf[64];
+    for (size_t i = 0; i < n; ++i) {
+        snprintf(buf, sizeof buf, "%s%.0f:%.0f:%d", i ? "," : "", ms_between(t0, v[i].start), v[i].ms, v[i].frame);
+        out += buf;
+    }
+    if (v.size() > n) {
+        out += ",+" + std::to_string(v.size() - n);
+    }
+    return out;
 }
 
 }  // namespace
@@ -715,7 +768,7 @@ void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
             break;
         }
         case VadEvent::Kind::Early: {
-            // session.py:803-820: a new early drops the previous speculation first
+            // session.py:803-820: a new early pass drops the previous ASR early pass's id first
             discard_speculative_locked(false);
             if (ev.pcm.empty()) {
                 break;
@@ -760,7 +813,7 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
         cancel_active_locked(true, !full_duplex_, "barge_in");
         barge = true;
     }
-    // Step 3: clear early_id_ first, so an early callback that trails this final starts nothing.
+    // Step 3: clear early_id_ first: the segment's ASR early pass is consumed by this final.
     early_id_ = 0;
     if (!engine_ok_locked()) {
         discard_speculative_locked(false);
@@ -793,7 +846,7 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
     if (!ok) {
         discard_speculative_locked(false);
         if (res.cancelled) {
-            return;  // a tap, close or supersede cancelled it and already aborted the speculation
+            return;  // a tap, close or supersede cancelled it and already cancelled the ASR early pass
         }
         EB_LOGW(kTag, "asr failed item=%s bytes=%zu", ev.item_id.c_str(), pcm.size());
         send_locked(asr_failed_event(ev.item_id, "asr_error"), nullptr, false);
@@ -812,17 +865,7 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
         send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
         return;
     }
-    // Adoption (session.py:865-883), decided before `completed` as Py does: exact text, and not failed
-    // before producing anything.
-    std::shared_ptr<LlmStream> adopted;
-    if (spec_llm_ && spec_llm_text_ == text && !spec_llm_->failed_before_content()) {
-        adopted = std::move(spec_llm_);
-        EB_LOGI(kTag, "speculative llm reused chars=%zu produced=%d", cp_len(text), adopted->produced() ? 1 : 0);
-    } else if (spec_llm_) {
-        spec_llm_->abort();
-    }
-    spec_llm_.reset();
-    spec_llm_text_.clear();
+    // Phase 4 (D1): no speculative cloud stream to adopt; the turn thread starts the one hop-0 request.
     EB_LOGI(kTag, "asr completed item=%s chars=%zu speech_ms=%d wall_ms=%.1f", ev.item_id.c_str(), cp_len(text),
             ev.speech_ms, asr_ms);
     Json done = Json::object();  // protocol.py:179-185
@@ -831,6 +874,9 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
     done["transcript"] = text;
     done["language"] = res.language.empty() ? "zh" : res.language;
     send_locked(std::move(done), nullptr, false);
+    // t0 of the turn (F36): the preempt deadline and every *_ms of the `preempt` line count from here, not
+    // from the ctx creation, which waits for the old turn thread's join (begin_turn)
+    const Clock::time_point t_completed = Clock::now();
     if (barge || app_canceled) {
         EB_LOGI(kTag, "barge_in response=%s speech_ms=%d asr_ms=%.1f reset_vad=%d app_canceled=%d", barge_id.c_str(),
                 ev.speech_ms, asr_ms, barge && !full_duplex_ ? 1 : 0, app_canceled ? 1 : 0);
@@ -839,9 +885,6 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
     // Step 6: a stop phrase ends with response.done{stopped} as that response's only event; never the
     // LLM, never history.  FIX #8: also after a gateway barge-in (Py returned at session.py:705-713).
     if (is_stop_command(text)) {
-        if (adopted) {
-            adopted->abort();
-        }
         EB_LOGI(kTag, "stop command item=%s chars=%zu", ev.item_id.c_str(), cp_len(text));
         std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
         if (!ctx) {
@@ -854,14 +897,11 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
     // Step 7: the turn (session.py:985-1005)
     std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
     if (!ctx) {
-        if (adopted) {
-            adopted->abort();
-        }
         return;
     }
-    ctx->llm = adopted;
+    ctx->t_completed = t_completed;
     append_history_locked(role_message("user", text));
-    start_turn_thread_locked(ctx, std::move(adopted), std::string());
+    start_turn_thread_locked(ctx, text);  // the transcript: exactly the history entry above (F37)
 }
 
 void Session::on_speech(const Json & ev, bool commit) {
@@ -893,7 +933,7 @@ void Session::on_speech(const Json & ev, bool commit) {
         return;
     }
     ctx->greeting = true;
-    start_turn_thread_locked(ctx, nullptr, std::move(merged));
+    start_turn_thread_locked(ctx, std::move(merged));
 }
 
 void Session::on_tool_results(const Json & ev) {
@@ -974,15 +1014,15 @@ std::shared_ptr<Session::ResponseCtx> Session::new_response_locked() {
     return ctx;
 }
 
-void Session::start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::shared_ptr<LlmStream> adopted,
-                                       std::string greeting_text) {
+void Session::start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::string text) {
     try {
         if (ctx->greeting) {
-            turn_thread_ = std::thread(&Session::greeting_main, this, ctx, std::move(greeting_text));
+            turn_thread_ = std::thread(&Session::greeting_main, this, ctx, std::move(text));
         } else {
-            turn_thread_ = std::thread(&Session::turn_main, this, ctx, std::move(adopted));
+            turn_thread_ = std::thread(&Session::turn_main, this, ctx, std::move(text));
         }
     } catch (const std::system_error & e) {
+        // F15: a turn whose thread did not start records nothing (no `preempt` line, no counter)
         EB_LOGE(kTag, "turn thread not started response=%s: %s", ctx->response_id.c_str(), e.what());
         if (ctx->llm) {
             ctx->llm->abort();
@@ -1006,7 +1046,7 @@ std::shared_ptr<Session::ResponseCtx> Session::cancel_active_locked(bool send_ca
         return nullptr;  // idempotent: no second canceled, the VAD left alone (KEEP bug 42)
     }
     if (old->llm) {
-        old->llm->abort();  // the adopted or hop stream; post-abort warm allowed (§4.8.4)
+        old->llm->abort();  // the hop stream; post-abort warm allowed (§4.8.4)
         old->llm.reset();
     }
     if (reset_vad) {
@@ -1014,7 +1054,7 @@ std::shared_ptr<Session::ResponseCtx> Session::cancel_active_locked(bool send_ca
     }
     ++gen_;
     active_.reset();
-    old->cancel.store(true);
+    old->cancel.store(true);  // also ends a Preempt::generate of this response at its next llama call
     pacer_->abort(old->gen);
     if (tool_wait_.ctx == old) {
         // FIX #1 (§4.8.9): answered calls keep their result, the rest get the placeholder
@@ -1050,13 +1090,9 @@ void Session::finish_response_locked(const std::shared_ptr<ResponseCtx> & ctx) {
 }
 
 void Session::discard_speculative_locked(bool cancel_asr) {
-    // session.py:885-899.  Clearing early_id_ makes a late early callback start nothing (§4.7.3).
+    // session.py:885-899, the ASR side only: Phase 4 (D1) removed the speculative cloud stream, so this
+    // clears the ASR early pass's id (no reader since Phase 4) and cancels the ASR segment.
     early_id_ = 0;
-    if (spec_llm_) {
-        spec_llm_->abort();
-        spec_llm_.reset();
-    }
-    spec_llm_text_.clear();
     // §2.4: holder only (not "open": close's cleanup runs it on a session whose send already failed)
     if (cancel_asr && gw_.asr_stream && gw_.slot.is_holder(this)) {
         gw_.asr_stream->cancel();
@@ -1064,7 +1100,7 @@ void Session::discard_speculative_locked(bool cancel_asr) {
 }
 
 void Session::reset_vad_locked() {
-    // §4.6.4: a reset that drops an open segment also cancels its ASR segment and speculation
+    // §4.6.4: a reset that drops an open segment also cancels its ASR segment (and its early pass)
     const bool had_segment = vad_.active();
     vad_.reset();
     if (had_segment) {
@@ -1187,83 +1223,213 @@ void Session::HopStream::abort_if_running() {
     }
 }
 
-void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::shared_ptr<LlmStream> adopted) {
-    // session.py:1329-1441 (_run_deepseek_turn).  Blocks only in LlmStream::next, Pacer::finish_hop and the
-    // tool wait, each woken by cancel_active.
+void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript) {
+    // session.py:1329-1441 (_run_deepseek_turn) plus the Phase 4 hop 0 (phase4_interfaces.md §6.2).  Blocks
+    // only in Preempt::generate (without Session::mu, bounded by the deadline plus one llama call; polls
+    // cur->cancel), LlmStream::next, Pacer::finish_hop and the tool wait, each woken by cancel_active.
     HopStream hs;
-    try {
-        for (int hop = 0; hop < kMaxHops; ++hop) {
-            const bool tools_allowed = hop < kMaxHops - 1;
-            const bool from_spec = hop == 0 && adopted != nullptr;
-            if (from_spec) {
-                hs = HopStream{std::move(adopted), false};
+    PreemptRecord rec;  // F44: this thread's stack only; recorded once (F8), at the latest by the epilogue
+    rec.gen = cur->gen;
+    rec.t0 = cur->t_completed;
+    // A turn exception (A18): end=error, which only `phrases` counts; then failed/llm_error as before.
+    // Wrapped, so nothing leaves the thread function from a catch handler either.
+    auto turn_failed = [&](const char * what) {
+        try {
+            if (what) {
+                EB_LOGE(kTag, "turn failed response=%s: %s", cur->response_id.c_str(), what);
             } else {
-                hs = HopStream{start_hop_chat(cur, tools_allowed), false};
-                if (!hs.s) {
-                    break;  // cancelled, or the session is ending: no request, no event
+                EB_LOGE(kTag, "turn failed response=%s", cur->response_id.c_str());
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (rec.response_id.empty()) {
+                rec.response_id = cur->response_id;
+            }
+            if (!rec.recorded) {
+                rec.end = PreemptEnd::Error;
+                if (rec.have_stream && hs.s) {
+                    rec.ls = hs.s->stats();
                 }
             }
-            if (run_hop(cur, hs, from_spec, tools_allowed) != HopEnd::Next) {
+            record_preempt(&rec);
+            if (is_current_locked(cur)) {
+                pacer_->abort(cur->gen);
+                send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
+            }
+        } catch (...) {
+            EB_LOGE(kTag, "turn failure handling failed response=%s", cur->response_id.c_str());
+        }
+    };
+    try {
+        rec.response_id = cur->response_id;
+        std::string phrase;
+        if (gw_.preempt) {
+            // Hop 0's phrase, without Session::mu (F24).  The deadline counts from t_completed (F36).
+            rec.enabled = true;
+            try {
+                rec.r = gw_.preempt->generate(transcript, &cur->cancel,
+                                              cur->t_completed + std::chrono::milliseconds(kPreemptDeadlineMs));
+                if (rec.r.ok()) {
+                    rec.validated = true;
+                    // test #21 only (F51): FAULT_INJECT=preempt_reject hands the validator an empty raw text (-> S1)
+                    const std::string raw =
+                        gw_.settings.fault_inject == FaultInject::PreemptReject ? std::string() : rec.r.text;
+                    phrase = preempt_phrase(raw, &rec.why);
+                }
+            } catch (const std::exception & e) {
+                rec.caught = true;  // F25: generate never throws by contract; outcome error, P = ""
+                phrase.clear();
+                EB_LOGE(kTag, "preempt generate threw response=%s: %s", cur->response_id.c_str(), e.what());
+            } catch (...) {
+                rec.caught = true;
+                phrase.clear();
+                EB_LOGE(kTag, "preempt generate threw response=%s", cur->response_id.c_str());
+            }
+            rec.phrase = phrase;
+        }
+        for (int hop = 0; hop < kMaxHops; ++hop) {
+            const bool tools_allowed = hop < kMaxHops - 1;
+            const std::string & p = hop == 0 ? phrase : kNoPhrase;  // F3: the phrase and its note on hop 0 only
+            hs = HopStream{start_hop_chat(cur, hop, tools_allowed, p), false};
+            if (!hs.s) {
+                break;  // cancelled (also during generate: F31), or the session is ending: no request, no event
+            }
+            if (hop == 0) {
+                rec.t_post = Clock::now();
+                rec.have_stream = true;
+            }
+            if (run_hop(cur, hs, tools_allowed, p, hop == 0 ? &rec : nullptr) != HopEnd::Next) {
                 break;
             }
         }
     } catch (const std::exception & e) {
-        EB_LOGE(kTag, "turn failed response=%s: %s", cur->response_id.c_str(), e.what());
-        std::lock_guard<std::mutex> lk(mu_);
-        if (is_current_locked(cur)) {
-            pacer_->abort(cur->gen);
-            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
-        }
+        turn_failed(e.what());
     } catch (...) {
-        EB_LOGE(kTag, "turn failed response=%s", cur->response_id.c_str());
+        turn_failed(nullptr);
+    }
+    // F3 (PHASE9 §4.8): the epilogue cannot terminate the process
+    try {
         std::lock_guard<std::mutex> lk(mu_);
-        if (is_current_locked(cur)) {
-            pacer_->abort(cur->gen);
-            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
+        try {
+            hs.abort_if_running();
+            cur->llm.reset();
+            finish_response_locked(cur);
+        } catch (...) {
+            EB_LOGE(kTag, "turn epilogue cleanup failed response=%s", cur->response_id.c_str());
         }
+        // the backstop (F8): a cancel or an early stop records here, with end=canceled.  hs is still hop 0's
+        // stream when nothing recorded yet (a later hop starts only after hop 0 recorded tool_calls), so a
+        // cancel records attempts, http and stalled too
+        if (!rec.recorded && rec.have_stream && hs.s) {
+            rec.ls = hs.s->stats();
+        }
+        if (rec.response_id.empty()) {
+            rec.response_id = cur->response_id;
+        }
+        record_preempt(&rec);
+    } catch (...) {
+        EB_LOGE(kTag, "turn epilogue failed response=%s", cur->response_id.c_str());
     }
-    std::lock_guard<std::mutex> lk(mu_);
-    hs.abort_if_running();
-    if (adopted) {
-        adopted->abort();  // the turn ended before hop 0 took it
-    }
-    cur->llm.reset();
-    finish_response_locked(cur);
 }
 
-std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, bool tools_allowed) {
+std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
+                                                   const std::string & phrase) {
     Json messages;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!is_current_locked(cur)) {
-            return nullptr;
+            return nullptr;  // I1/I2: a cancel or supersede during generate sends no request (F31)
         }
-        messages = llm_messages_locked();
+        messages = llm_messages_locked();  // [system] + history
+    }
+    // F3: the continuation note goes on this request's copy of the last user message only; history_ never
+    // sees it, and a retried attempt resends the same body (llm.cpp unchanged)
+    bool note = false;
+    if (!phrase.empty()) {
+        Json * last = messages.is_array() && !messages.empty() ? &messages.back() : nullptr;
+        const Json * role = last ? member(*last, "role") : nullptr;
+        const Json * content = last ? member(*last, "content") : nullptr;
+        if (role && role->is_string() && role->get_ref<const std::string &>() == "user" && content &&
+            content->is_string()) {
+            std::string with_note = content->get<std::string>() + continuation_note(phrase);
+            (*last)["content"] = std::move(with_note);
+            note = true;
+        } else {
+            // F47: unreachable on hop 0 (on_vad_final appended the user text last); P is still spoken
+            EB_LOGW(kTag, "continuation note skipped response=%s: last message is not a user text",
+                    cur->response_id.c_str());
+        }
     }
     // Serialized without Session::mu; tools_openai_ is immutable after session.create
     std::string body = chat_body(gw_.settings, messages, tools_openai_, tools_allowed ? "auto" : "none");
+    const size_t body_bytes = body.size();
     std::lock_guard<std::mutex> lk(mu_);
     if (!is_current_locked(cur)) {
         return nullptr;
     }
     std::shared_ptr<LlmStream> s = streams_.start_chat(llm_, std::move(body), shared_from_this());
     cur->llm = s;  // null after streams_.close(): the session is ending
+    if (s) {
+        // F43: one site for the counter and the `hop chat` line (A8)
+        gw_.counters.llm_streams.fetch_add(1, std::memory_order_relaxed);
+        EB_LOGI(kTag, "hop chat response=%s hop=%d note=%d body_bytes=%zu", cur->response_id.c_str(), hop,
+                note ? 1 : 0, body_bytes);
+    }
     return s;
 }
 
-Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool from_spec, bool tools_allowed) {
-    // One hop of session.py:1341-1392 through _stream_speech (:1242-1302)
+Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool tools_allowed,
+                                 const std::string & phrase, PreemptRecord * rec) {
+    // One hop of session.py:1341-1392 through _stream_speech (:1242-1302), plus the Phase 4 phrase on hop 0
+    // (phase4_interfaces.md §6.4).  With phrase == "" (hops >= 1, PREEMPT=0, no accepted phrase) the dedup
+    // passes everything through, so the hop is exactly the Phase 3 hop (F2).
     std::string full;
     std::vector<ToolCall> calls;
-    TtsChunker chunker;  // per hop, so first_chunk restarts (§4.9.1)
-    bool retried = false;
+    TtsChunker chunker;  // per hop, so first_chunk restarts (§4.9.1); P bypasses it (F5)
+    PhraseDedup dd(phrase);
+    // The record keeps the dedup's last state on every way out of this hop (a cancel included); the terminal
+    // sites below copy it themselves before they record.
+    struct DedupCopy {
+        const PhraseDedup & src;
+        PreemptRecord * out;
+        ~DedupCopy() {
+            if (out && !out->recorded) {
+                out->dedup = src.outcome();
+                out->miss_lcp = src.miss_lcp();
+                out->miss_contains = src.miss_contains();
+            }
+        }
+    } dedup_copy{dd, rec};
+    auto copy_dedup = [&dd, rec] {
+        rec->dedup = dd.outcome();
+        rec->miss_lcp = dd.miss_lcp();
+        rec->miss_contains = dd.miss_contains();
+    };
     const auto t0 = Clock::now();
+    if (rec) {
+        rec->t_hop = t0;  // F16: just before begin_hop
+    }
     {
+        // F4 / §6.6 rule 2: begin_hop, P's delta and P's submit share this Session::mu section after
+        // is_current_locked (the generation fence: no P after response.canceled, F30)
         std::lock_guard<std::mutex> lk(mu_);
         if (!is_current_locked(cur)) {
             return HopEnd::Stop;
         }
         pacer_->begin_hop(cur->gen);
+        if (!phrase.empty()) {
+            // TEXT_DELTA before AUDIO_STARTED (test_response.py:385)
+            Json d = response_event("response.output_text.delta", cur->response_id, cur->gen);
+            d["delta"] = phrase;
+            if (!send_locked(std::move(d), cur.get(), false)) {
+                return HopEnd::Stop;
+            }
+            std::vector<std::string> one{phrase};  // its own TTS chunk, not via the chunker (F5)
+            submit_locked(cur, one);
+            full = phrase;  // D3: text.done = history = P + released cloud text (F7)
+            if (rec) {
+                rec->phrase_sent = true;
+            }
+        }
     }
     for (;;) {
         LlmItem it = hs.next(Clock::now() + kTtsFailurePoll);
@@ -1276,7 +1442,7 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             }
             if (pacer_->tts_failed(cur->gen)) {
                 lk.unlock();
-                tts_failure(cur, hs, std::move(full), {}, tools_allowed);
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec);
                 return HopEnd::Stop;
             }
             continue;
@@ -1286,19 +1452,33 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             if (!is_current_locked(cur)) {
                 return HopEnd::Stop;
             }
-            full += it.text;
+            if (rec && !rec->t_cloud_first) {
+                rec->t_cloud_first = Clock::now();
+            }
+            // F6: held text is never sent, submitted or added to `full`; a release is raw bytes, verbatim
+            const std::string rel = dd.push(it.text);
+            if (!rel.empty() && rec && !rec->t_release) {
+                rec->t_release = Clock::now();
+            }
+            full += rel;
             if (pacer_->tts_failed(cur->gen)) {
                 lk.unlock();
-                tts_failure(cur, hs, std::move(full), {}, tools_allowed);
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec);
                 return HopEnd::Stop;
             }
-            // deltas go out as they arrive (§0 Speech out), verbatim (test_response.py:409-424)
+            if (rel.empty()) {
+                continue;  // held or skipped: no delta, no chunker
+            }
+            // deltas go out as they are released (§0 Speech out), verbatim (test_response.py:409-424)
             Json d = response_event("response.output_text.delta", cur->response_id, cur->gen);
-            d["delta"] = it.text;
+            d["delta"] = rel;
             if (!send_locked(std::move(d), cur.get(), false)) {
                 return HopEnd::Stop;
             }
-            std::vector<std::string> chunks = chunker.push(it.text);
+            std::vector<std::string> chunks = chunker.push(rel);
+            if (!chunks.empty() && rec && !rec->t_submit) {
+                rec->t_submit = Clock::now();  // the first continuation chunk (P's submit excluded)
+            }
             submit_locked(cur, chunks);
             continue;
         }
@@ -1307,36 +1487,38 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             if (!is_current_locked(cur)) {
                 return HopEnd::Stop;
             }
-            if (from_spec && !retried && full.empty() && !hs.s->produced()) {
-                // session.py:1350-1363: the pre-started request failed before producing anything
-                retried = true;
-                EB_LOGW(kTag, "speculative llm produced nothing (%s), retrying response=%s", it.error.c_str(),
-                        cur->response_id.c_str());
-                lk.unlock();
-                hs = HopStream{start_hop_chat(cur, tools_allowed), false};
-                if (!hs.s) {
-                    return HopEnd::Stop;
-                }
-                continue;
-            }
+            dd.fail();  // A5: Failed only while holding
             if (pacer_->tts_failed(cur->gen)) {
                 // review P2: a clause failed in TTS before the LLM failed.  Python raises TtsUnavailableError
                 // at that clause (session.py:1263) and its drain swallows the LLM error (:1324-1326), so the
                 // turn ends as a TTS failure: text.done, history, failed/tts_unavailable.  hs is terminal,
                 // so tts_failure does not drain.
                 lk.unlock();
-                tts_failure(cur, hs, std::move(full), {}, tools_allowed);
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec);
                 return HopEnd::Stop;
             }
-            // §4.8.11 (session.py:1428-1436): queued audio cut with no audio.done (KEEP bug 57), no text.done
+            // §4.8.11 (session.py:1428-1436): queued audio cut with no audio.done (KEEP bug 57), no text.done.
+            // Phase 4 (D1): the speculative "produced nothing" retry is gone; hop 0 has the stream's own
+            // retries only (≤ 3 attempts, F1).
             EB_LOGW(kTag, "llm failed response=%s error=%s", cur->response_id.c_str(), it.error.c_str());
-            pacer_->abort(cur->gen);
+            HopStats st;
+            pacer_->abort(cur->gen, rec ? &st : nullptr);  // F32: the fail-class tail is measured from these stats
+            if (rec) {
+                rec->t_failed = Clock::now();
+                rec->st = std::move(st);
+                rec->have_stats = true;
+                rec->ls = hs.s->stats();
+                copy_dedup();
+                rec->end = PreemptEnd::Failed;
+                record_preempt(rec);  // F8: right before the hop-0 terminal event
+            }
             send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
             return HopEnd::Stop;
         }
         if (it.type == LlmItem::Type::ToolCalls && tools_allowed) {
             calls = std::move(it.calls);
         }
+        dd.finish();  // A4: never releases; Holding -> short_drop or no_text
         break;  // End, or ToolCalls (ignored on the last hop: not relayed, not in history, §4.8.6)
     }
     {
@@ -1346,19 +1528,31 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         }
         if (pacer_->tts_failed(cur->gen)) {
             lk.unlock();
-            tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed);
+            tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec);
             return HopEnd::Stop;
         }
         std::vector<std::string> tail = chunker.flush();  // split_for_tts on the rest (session.py:1272-1274)
+        if (!tail.empty() && rec && !rec->t_submit) {
+            rec->t_submit = Clock::now();
+        }
         submit_locked(cur, tail);
     }
     HopStats st;
     const HopResult hr = pacer_->finish_hop(cur->gen, &st);
+    if (rec) {
+        rec->st = st;
+        rec->have_stats = true;
+        rec->ls = hs.s->stats();
+        copy_dedup();
+    }
+    // §9.2: the Phase 3 text up to calls=, then the Phase 4 fields (never insert one before calls=)
     EB_LOGI(kTag, "hop done response=%s result=%d frames=%d underruns=%d first_frame_ms=%.1f hop_ms=%.1f chars=%zu "
-            "calls=%zu", cur->response_id.c_str(), (int) hr, st.frames, st.underruns, st.first_frame_ms, ms_since(t0),
-            cp_len(full), calls.size());
+            "calls=%zu stall_max_ms=%.1f dead_air=%zu capped=%s chunk_frames=%s lead_trim_ms=%.0f",
+            cur->response_id.c_str(), (int) hr, st.frames, st.underruns, st.first_frame_ms, ms_since(t0),
+            cp_len(full), calls.size(), st.stall_max_ms, st.holes.size(), int_list(st.capped).c_str(),
+            int_list(st.chunk_frames).c_str(), st.lead_trim_ms);
     if (hr == HopResult::TtsFailed) {
-        tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed);
+        tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec);
         return HopEnd::Stop;
     }
     if (hr != HopResult::Done) {
@@ -1380,7 +1574,11 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         append_history_locked(assistant_entry(full, calls));
         const ToolRound r = tool_round_locked(lk, cur, calls);
         if (r != ToolRound::Answered && r != ToolRound::NoneUsable) {
-            return HopEnd::Stop;
+            return HopEnd::Stop;  // the turn's backstop records end=canceled
+        }
+        if (rec) {
+            rec->end = PreemptEnd::ToolCalls;
+            record_preempt(rec);
         }
         send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "tool_calls"));
         std::shared_ptr<ResponseCtx> next = next_hop_locked(cur);
@@ -1390,22 +1588,36 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         cur = std::move(next);
         return HopEnd::Next;
     }
-    // session.py:1386-1391: whitespace-only text counts as text
+    // session.py:1386-1391: whitespace-only text counts as text.  D3 (§6.6 rule 6): nothing released after a
+    // spoken P still ends completed with text.done = history = P; empty needs P = "".
     if (!full.empty()) {
         append_history_locked(assistant_entry(full, {}));
+        if (rec) {
+            rec->end = PreemptEnd::Completed;
+            record_preempt(rec);
+        }
         send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "completed"));
     } else {
+        if (rec) {
+            rec->end = PreemptEnd::Empty;
+            record_preempt(rec);
+        }
         send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "empty"));
     }
     return HopEnd::Stop;
 }
 
 void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
-                          std::vector<ToolCall> calls, bool tools_allowed) {
-    // §4.8.12: session.py:1279-1302 (stop the audio first), :1304-1327 (drain), :1395-1427 (history, tools)
+                          std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec) {
+    // §4.8.12: session.py:1279-1302 (stop the audio first), :1304-1327 (drain), :1395-1427 (history, tools).
+    // Phase 4 (phase4_interfaces.md §6.5): the drain goes through hop 0's dedup, so history holds what the
+    // dedup would have released; the hop's stats come from abort(gen, &st) (F32).
     {
         std::lock_guard<std::mutex> lk(mu_);
-        pacer_->abort(cur->gen);
+        pacer_->abort(cur->gen, rec ? &rec->st : nullptr);
+        if (rec) {
+            rec->have_stats = true;
+        }
     }
     EB_LOGW(kTag, "tts unavailable response=%s", cur->response_id.c_str());
     const double drain_s = gw_.settings.tts_failure_drain_s;
@@ -1415,11 +1627,22 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
         for (;;) {
             LlmItem it = hs.next(until);
             if (it.type == LlmItem::Type::Text) {
-                full += it.text;
+                full += dd ? dd->push(it.text) : it.text;
                 continue;
             }
             if (it.type == LlmItem::Type::ToolCalls) {
                 calls = std::move(it.calls);
+                if (dd) {
+                    dd->finish();
+                }
+            } else if (it.type == LlmItem::Type::End) {
+                if (dd) {
+                    dd->finish();
+                }
+            } else if (it.type == LlmItem::Type::Failed) {
+                if (dd) {
+                    dd->fail();
+                }
             } else if (it.type == LlmItem::Type::Timeout) {
                 EB_LOGI(kTag, "tts failure drain timeout response=%s", cur->response_id.c_str());
             }
@@ -1434,7 +1657,8 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
         // CancelledError (session.py:1322-1323, 1393) before the handler that writes history (:1395-1422)
         // runs: no text.done, no assistant entry, no tool placeholders.  cancel_active_locked, the only
         // setter of the flag, already sent response.canceled.  A ctx that is only no longer current (a
-        // failed send closed the session, no cancel) still runs Python's handler below.
+        // failed send closed the session, no cancel) still runs Python's handler below.  Phase 4: the
+        // record's end stays canceled; the turn's backstop records it.
         EB_LOGI(kTag, "tts failure of a canceled response=%s: nothing written", cur->response_id.c_str());
         return;
     }
@@ -1453,10 +1677,28 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
     }
     if (!calls.empty()) {
         if (is_current_locked(cur)) {
-            tool_round_locked(lk, cur, calls);  // the tool runs, no next hop (session.py:1412-1415)
+            const ToolRound r = tool_round_locked(lk, cur, calls);  // the tool runs, no next hop (session.py:1412-1415)
+            if (r == ToolRound::Cancelled || r == ToolRound::TimedOut) {
+                // review TF-1: response.canceled was already sent; keep rec->end as Canceled for the backstop
+                return;
+            }
         } else {
             write_tool_messages_locked(calls, kToolUnfinished);  // session.py:1416-1422
         }
+    }
+    if (rec) {
+        // F21: the dedup fields show the state after the drain; tts_failed counts in `phrases` only.
+        // Recorded whether or not the terminal below is then sent.
+        rec->end = PreemptEnd::TtsFailed;
+        if (dd) {
+            rec->dedup = dd->outcome();
+            rec->miss_lcp = dd->miss_lcp();
+            rec->miss_contains = dd->miss_contains();
+        }
+        if (rec->have_stream && hs.s) {
+            rec->ls = hs.s->stats();
+        }
+        record_preempt(rec);
     }
     if (is_current_locked(cur)) {
         send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_unavailable"));
@@ -1585,8 +1827,8 @@ void Session::greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text) 
         if (started) {
             HopStats st;
             const HopResult hr = pacer_->finish_hop(cur->gen, &st);
-            EB_LOGI(kTag, "greeting done response=%s result=%d frames=%d first_frame_ms=%.1f", cur->response_id.c_str(),
-                    (int) hr, st.frames, st.first_frame_ms);
+            EB_LOGI(kTag, "greeting done response=%s result=%d frames=%d first_frame_ms=%.1f lead_trim_ms=%.0f",
+                    cur->response_id.c_str(), (int) hr, st.frames, st.first_frame_ms, st.lead_trim_ms);
             std::lock_guard<std::mutex> lk(mu_);
             if (hr == HopResult::Done) {
                 send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "completed"));
@@ -1597,73 +1839,137 @@ void Session::greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text) 
             }
         }
     } catch (const std::exception & e) {
-        EB_LOGE(kTag, "greeting failed response=%s: %s", cur->response_id.c_str(), e.what());
-        std::lock_guard<std::mutex> lk(mu_);
-        pacer_->abort(cur->gen);
-        send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_error"));
+        try {
+            EB_LOGE(kTag, "greeting failed response=%s: %s", cur->response_id.c_str(), e.what());
+            std::lock_guard<std::mutex> lk(mu_);
+            pacer_->abort(cur->gen);
+            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_error"));
+        } catch (...) {
+        }
+    } catch (...) {
+        // F2 (PHASE9 §4.8): the same body as the std::exception catch, so no exception leaves the thread
+        try {
+            EB_LOGE(kTag, "greeting failed response=%s", cur->response_id.c_str());
+            std::lock_guard<std::mutex> lk(mu_);
+            pacer_->abort(cur->gen);
+            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_error"));
+        } catch (...) {
+        }
     }
-    std::lock_guard<std::mutex> lk(mu_);
-    finish_response_locked(cur);
+    // the epilogue, wrapped like turn_main's (F3)
+    try {
+        std::lock_guard<std::mutex> lk(mu_);
+        finish_response_locked(cur);
+    } catch (...) {
+        EB_LOGE(kTag, "greeting epilogue failed response=%s", cur->response_id.c_str());
+    }
 }
 
 // =====================================================================================================
-// Speculative LLM (session.py:822-883; plan §4.7.3)
+// Phase 4 record: the `preempt` line and the /metrics counters (phase4_interfaces.md §5.5, §9.1; plan §6)
 // =====================================================================================================
 
-void Session::on_early_result(GatewayContext & gw, uint64_t job_id, const AsrResult & result) {
-    // ASR worker thread: leaf locks only (holder_mu, streams_mu), never blocks, never throws (R20).
-    // Its duration (entry -> return, thread start included) is logged at INFO for every call.
-    const auto t0 = Clock::now();
-    const char * outcome = "error";
-    try {
-        if (!gw.settings.llm_speculative) {
-            outcome = "speculative_off";  // session.py:847
-        } else if (std::shared_ptr<Session> s = gw.slot.holder()) {
-            Session * raw = s.get();  // alive while the stream thread holds `owner` (s), which runs the body
-            std::string text = result.text;
-            LlmStream::BodyFn body = [raw, job_id, text](LlmStream & self) {
-                return raw->speculative_body(self, job_id, text);
-            };
-            std::shared_ptr<LlmStream> started = s->streams_.start_chat(s->llm_, std::move(body), s);
-            outcome = started ? "stream_started" : "stream_not_started";
+const char * Session::preempt_end_name(PreemptEnd e) {
+    switch (e) {
+        case PreemptEnd::Completed: return "completed";
+        case PreemptEnd::ToolCalls: return "tool_calls";
+        case PreemptEnd::Empty: return "empty";
+        case PreemptEnd::Failed: return "failed";
+        case PreemptEnd::TtsFailed: return "tts_failed";
+        case PreemptEnd::Canceled: return "canceled";
+        case PreemptEnd::Error: return "error";
+    }
+    return "error";
+}
+
+void Session::record_preempt(PreemptRecord * rec) {
+    // Session::mu is held by every caller; this reads only *rec, writes atomics and one log line.  The one
+    // increment site of phrases, dedup and dead_air (R22), so the counters and the log come from one record.
+    if (!rec || rec->recorded) {
+        return;
+    }
+    const PreemptRecord & r = *rec;
+
+    PhraseOutcomeInput in;
+    in.enabled = r.enabled;
+    in.caught = r.caught;
+    in.stop = r.r.stop;
+    in.validated = r.validated;
+    in.rejected = !r.why.empty();
+    in.has_phrase = !r.phrase.empty();
+    in.phrase_sent = r.phrase_sent;
+    const PhraseOutcome outcome = phrase_outcome(in);
+
+    // Counter scopes (§5.5): hop-0 ends completed / tool_calls / empty / failed; a cancel, a TTS failure and a
+    // turn exception (A18) count in `phrases` only.
+    const bool in_scope = r.end == PreemptEnd::Completed || r.end == PreemptEnd::ToolCalls ||
+                          r.end == PreemptEnd::Empty || r.end == PreemptEnd::Failed;
+    const bool clean_request = r.have_stream && r.ls.attempts == 1 && !r.ls.stalled;
+    DeadAirCounts air;
+    if (in_scope && r.have_stats) {
+        DeadAirInput di;
+        di.st = &r.st;
+        di.phrase_spoken = r.phrase_sent;
+        di.t_release = r.t_release;
+        di.clean_request = clean_request;
+        di.t_failed = r.t_failed;
+        air = classify_dead_air(di);
+    }
+    bool count_dedup = false;
+    if (outcome == PhraseOutcome::Spoken && in_scope) {
+        if (r.dedup == DedupOutcome::None) {
+            // F35: an invariant breach that G-M then shows; nothing is incremented for it
+            EB_LOGW(kTag, "dedup outcome none on a spoken phrase response=%s", r.response_id.c_str());
         } else {
-            outcome = "no_holder";
+            count_dedup = true;
         }
-    } catch (const std::exception & e) {
-        EB_LOGE(kTag, "early callback failed job=%llu: %s", ull(job_id), e.what());
-    } catch (...) {
-        EB_LOGE(kTag, "early callback failed job=%llu", ull(job_id));
     }
-    try {
-        EB_LOGI(kTag, "early callback job=%llu outcome=%s callback_ms=%.3f", ull(job_id), outcome, ms_since(t0));
-    } catch (...) {
-    }
-}
 
-std::optional<std::string> Session::speculative_body(LlmStream & self, uint64_t job_id, const std::string & raw_text) {
-    // The speculative stream's own thread, before the LlmClient request mutex.
-    Json messages;
-    std::string text;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        text = py_strip(fault_text(raw_text));
-        // job_id == early_id_ is required, not an optimisation: AsrStream decides under its mu_ and calls
-        // after releasing it, so this can trail a resume, cancel, begin or final takeover, and it reaches
-        // whoever holds the slot now (asr_stream.h EarlyFn).  Job ids are unique per stream.
-        if (job_id == 0 || job_id != early_id_ || closed_ || active_ || spec_llm_) {
-            return std::nullopt;
-        }
-        // the final's full filter (CHG: Py checked non-empty, echo and stop only, session.py:834-843)
-        if (text.empty() || !has_speakable(text) || is_hotword_echo(text, hotwords()) || is_stop_command(text)) {
-            return std::nullopt;
-        }
-        spec_llm_ = self.shared_from_this();
-        spec_llm_text_ = text;
-        messages = llm_messages_locked();
+    // The `preempt` line (§9.1): lengths, reasons and timings only, never P, the transcript or cloud text (F11).
+    // All allocations happen before rec->recorded is flipped, so logging + counter increments below are atomic.
+    const char * stop = !r.enabled ? "off" : r.caught ? "error" : preempt_stop_name(r.r.stop);
+    const std::string verdict = !r.phrase.empty() ? std::string("ok")
+                              : !r.why.empty()    ? "reject:" + r.why
+                                                  : std::string("-");
+    const bool have_frames = r.have_stats && r.st.frames >= 1;
+    const double first_audio_ms =
+        have_frames && r.t_hop ? ms_between(r.t0, *r.t_hop) + r.st.first_frame_ms : -1.0;
+    const double tail_ms = r.end == PreemptEnd::Failed && have_frames && r.t_failed
+                               ? ms_between(r.st.last_frame_at + std::chrono::milliseconds(20), *r.t_failed)
+                               : 0.0;
+    const std::string chunk_frames = r.have_stats ? int_list(r.st.chunk_frames) : std::string("-");
+    const std::string capped = r.have_stats ? int_list(r.st.capped) : std::string("-");
+    const std::string holes = r.have_stats ? hole_list(r.st.holes, r.t0) : std::string("-");
+    const int attempts = r.have_stream ? r.ls.attempts : 0;
+    const int http = r.have_stream ? r.ls.http_status : 0;
+    const int stalled = r.have_stream && r.ls.stalled ? 1 : 0;
+    rec->recorded = true;
+    EB_LOGI(kTag,
+            "preempt response=%s gen=%llu outcome=%s stop=%s verdict=%s chars=%zu tokens=%d n_prompt=%d lock_ms=%.1f "
+            "prefill_ms=%.1f decode_ms=%.1f gen_ms=%.1f post_ms=%.1f first_audio_ms=%.1f cloud_first_ms=%.1f "
+            "release_ms=%.1f submit_ms=%.1f dedup=%s miss_lcp=%d miss_contains=%d attempts=%d http=%d stalled=%d "
+            "end=%s frames=%d chunk_frames=%s capped=%s holes=%s tail_ms=%.1f "
+            "air=wait_ok:%d,wait_retried:%d,gateway:%d,fail:%d,runaway:%d",
+            r.response_id.c_str(), ull(r.gen), phrase_outcome_name(outcome), stop, verdict.c_str(), cp_len(r.phrase),
+            r.r.tokens, r.r.n_prompt, r.r.lock_wait_ms, r.r.prefill_ms, r.r.decode_ms, r.r.gen_ms,
+            ms_from(r.t0, r.t_post), first_audio_ms, ms_from(r.t0, r.t_cloud_first), ms_from(r.t0, r.t_release),
+            ms_from(r.t0, r.t_submit), dedup_outcome_name(r.dedup), r.miss_lcp, r.miss_contains ? 1 : 0, attempts,
+            http, stalled, preempt_end_name(r.end), r.have_stats ? r.st.frames : 0, chunk_frames.c_str(),
+            capped.c_str(), holes.c_str(), tail_ms, air.n[(int) DeadAirClass::WaitOk],
+            air.n[(int) DeadAirClass::WaitRetried], air.n[(int) DeadAirClass::Gateway],
+            air.n[(int) DeadAirClass::Fail], air.n[(int) DeadAirClass::Runaway]);
+
+    // The counters (§5.5 order, A7): dedup and dead_air relaxed, then phrases with release, last
+    GatewayCounters & c = gw_.counters;
+    if (count_dedup) {
+        c.dedup[(int) r.dedup].fetch_add(1, std::memory_order_relaxed);
     }
-    messages.push_back(role_message("user", text));
-    EB_LOGI(kTag, "speculative llm started job=%llu chars=%zu", ull(job_id), cp_len(text));
-    return chat_body(gw_.settings, messages, tools_openai_, "auto");
+    for (int k = 0; k < kDeadAirClasses; ++k) {
+        if (air.n[k] > 0) {
+            c.dead_air[k].fetch_add((uint64_t) air.n[k], std::memory_order_relaxed);
+        }
+    }
+    c.phrases[(int) outcome].fetch_add(1, std::memory_order_release);
 }
 
 }  // namespace eb

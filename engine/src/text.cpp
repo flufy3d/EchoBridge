@@ -199,6 +199,125 @@ bool is_strong(char32_t c) { return kStrong.find(c) != U32V::npos; }
 bool is_clause(char32_t c) { return kClause.find(c) != U32V::npos; }
 bool is_punct(char32_t c) { return is_strong(c) || is_clause(c); }
 
+// Phase 4 (plan §2.9): the closing marks of PhraseDedup's post-hit skip set.  Opening marks are not here.
+constexpr U32V kDedupClosing = U"」』）》〉】〕〗〙〛”’)]}";
+
+// ---- Phase 4 helpers (phase4_interfaces.md §5.2) -------------------------------------------------
+
+// asr.py _normalize_echo on one code point: its casefold, keeping the str.isalnum code points
+void alnum_fold_append(char32_t c, U32 & out) {
+    const size_t at = out.size();
+    casefold_append(c, out);
+    out.erase(std::remove_if(out.begin() + (std::ptrdiff_t) at, out.end(), [](char32_t x) { return !is_alnum(x); }),
+              out.end());
+}
+
+U32 alnum_fold_u(U32V s) {
+    U32 out;
+    out.reserve(s.size());
+    for (char32_t c : s) {
+        alnum_fold_append(c, out);
+    }
+    return out;
+}
+
+// One unit of s at byte i under utf8_fix's rule (asr_text.cpp utf8_seq_len: CPython's maximal subpart):
+// returns its byte length (>= 1) and sets cp, U+FFFD for an invalid run.  *cut (optional) is true when the
+// run is a proper prefix of a well-formed sequence that only the end of s broke off, so more bytes could
+// still complete it.
+size_t utf8_unit(const std::string & s, size_t i, char32_t & cp, bool * cut = nullptr) {
+    if (cut) {
+        *cut = false;
+    }
+    const auto b = (uint8_t) s[i];
+    if (b < 0x80) {
+        cp = b;
+        return 1;
+    }
+    size_t need = 0;
+    uint8_t lo = 0x80, hi = 0xBF;
+    char32_t v = 0;
+    if (b >= 0xC2 && b <= 0xDF) {
+        need = 1;
+        v = b & 0x1F;
+    } else if (b == 0xE0) {
+        need = 2;
+        lo = 0xA0;
+        v = b & 0x0F;
+    } else if ((b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF) {
+        need = 2;
+        v = b & 0x0F;
+    } else if (b == 0xED) {
+        need = 2;
+        hi = 0x9F;
+        v = b & 0x0F;
+    } else if (b == 0xF0) {
+        need = 3;
+        lo = 0x90;
+        v = b & 0x07;
+    } else if (b >= 0xF1 && b <= 0xF3) {
+        need = 3;
+        v = b & 0x07;
+    } else if (b == 0xF4) {
+        need = 3;
+        hi = 0x8F;
+        v = b & 0x07;
+    } else {
+        cp = 0xFFFD;  // 0x80-0xC1, 0xF5-0xFF never start a sequence
+        return 1;
+    }
+    size_t k = 0;
+    for (; k < need && i + 1 + k < s.size(); k++) {
+        const auto c = (uint8_t) s[i + 1 + k];
+        if (c < (k == 0 ? lo : 0x80) || c > (k == 0 ? hi : 0xBF)) {
+            break;
+        }
+        v = (v << 6) | (c & 0x3F);
+    }
+    if (k == need) {
+        cp = v;
+        return need + 1;
+    }
+    cp = 0xFFFD;
+    if (cut) {
+        *cut = i + 1 + k == s.size();
+    }
+    return 1 + k;  // the broken prefix is one replacement; the offending byte starts the next unit
+}
+
+// preempt_phrase S0 step 1: "<think>…</think>" spans (leftmost, shortest), then the stray tags until none is
+// left (one str.replace pass would leave the tag a removal joins: "<<think>think>" -> "<think>")
+U32 strip_think(U32 t) {
+    static constexpr U32V kOpen = U"<think>", kClose = U"</think>";
+    for (size_t from = 0;;) {
+        const size_t i = t.find(kOpen.data(), from, kOpen.size());
+        if (i == U32::npos) {
+            break;
+        }
+        const size_t j = t.find(kClose.data(), i + kOpen.size(), kClose.size());
+        if (j == U32::npos) {
+            break;  // no span opens at or after i that also closes
+        }
+        t.erase(i, j + kClose.size() - i);
+        from = i;
+    }
+    for (;;) {
+        U32 u = remove_all(remove_all(t, kOpen), kClose);
+        if (u == t) {
+            return t;
+        }
+        t = std::move(u);
+    }
+}
+
+// preempt_phrase S0 step 4: the trailing run of STRONG ∪ CLAUSE ∪ whitespace
+U32 strip_phrase_tail(U32 t) {
+    while (!t.empty() && (is_punct(t.back()) || is_space(t.back()))) {
+        t.pop_back();
+    }
+    return t;
+}
+
 // ---- clean_for_tts (text.py:8-10, 39-54) ---------------------------------------------------------
 
 // The end of `https?://|www\.` (re.IGNORECASE) starting at t[i], or kNone.  Only the letters are
@@ -1047,19 +1166,8 @@ bool is_stop_command(const std::string & text) {
 
 bool is_hotword_echo(const std::string & text, const std::vector<std::string> & hotwords) {
     // asr.py:59-60 _normalize_echo: casefold, then drop [\s\W_]+, i.e. keep the str.isalnum code points
-    auto normalize = [](const U32 & s) {
-        U32 folded;
-        for (char32_t c : s) {
-            casefold_append(c, folded);
-        }
-        U32 out;
-        for (char32_t c : folded) {
-            if (is_alnum(c)) {
-                out.push_back(c);
-            }
-        }
-        return out;
-    };
+    // (alnum_fold, Phase 4: moved out of this function unchanged)
+    auto normalize = [](const U32 & s) { return alnum_fold_u(s); };
     // asr.py:73-91
     std::vector<U32> terms;
     for (const std::string & h : hotwords) {
@@ -1095,6 +1203,262 @@ bool is_hotword_echo(const std::string & text, const std::vector<std::string> & 
         remainder = remove_all(remainder, prefix);
     }
     return remainder.size() <= 2;
+}
+
+// ---- Phase 4: the pre-emptive phrase (plan §2.6-2.9; phase4_interfaces.md §5.2) ---------------------
+
+bool is_phrase_stop(char32_t c) { return is_punct(c); }
+
+const char * phrase_step_name(PhraseStep s) {
+    switch (s) {
+        case PhraseStep::Continue: return "continue";
+        case PhraseStep::Punct: return "punct";
+        case PhraseStep::Eog: return "eog";
+        case PhraseStep::Cap: return "cap";
+    }
+    return "?";
+}
+
+PhraseStep phrase_step(const std::vector<std::string> & pieces, bool eog, int max_tokens, std::string & out) {
+    // utf8_stream_decode's output is well formed, so every unit below is one real code point
+    const std::string text = utf8_stream_decode(pieces);
+    for (size_t i = 0; i < text.size();) {
+        char32_t c;
+        i += utf8_unit(text, i, c);
+        if (is_phrase_stop(c)) {
+            out = text.substr(0, i);
+            return PhraseStep::Punct;
+        }
+    }
+    if (eog) {
+        out = text;
+        return PhraseStep::Eog;
+    }
+    if ((long) pieces.size() >= (long) max_tokens) {
+        out = text;
+        return PhraseStep::Cap;
+    }
+    out.clear();
+    return PhraseStep::Continue;
+}
+
+std::u32string alnum_fold(const std::string & s) { return alnum_fold_u(decode(s)); }
+
+std::string preempt_phrase(const std::string & raw, std::string * why) {
+    // S0.1 think spans and tags
+    const U32 t = strip_think(decode(raw));
+    // S0.2 (A3): non-printable code points that are not whitespace (whitespace is clean_for_tts's job)
+    U32 a;
+    a.reserve(t.size());
+    for (char32_t c : t) {
+        if (is_printable(c) || is_space(c)) {
+            a.push_back(c);
+        }
+    }
+    // S0.3 clean_for_tts, S0.4 the trailing stop/space run
+    U32 core = strip_phrase_tail(clean_u(a));
+    // P = core + "，" goes to the TTS uncleaned, so it must be a fixed point of clean_for_tts (the contract's
+    // property).  clean_u is not idempotent where removing a markdown or So code point joins a URL, or where
+    // a trailing bare scheme ("www.", "https://") takes the appended "，" as its \S+: repeat 3-4 until it is.
+    // Every repeat removes a URL token (>= 5 code points), so core shrinks strictly; the guard cannot fire.
+    for (;;) {
+        U32 p = core;
+        p.push_back(U'，');
+        const U32 c = clean_u(p);
+        if (c == p) {
+            break;
+        }
+        U32 next = strip_phrase_tail(c);
+        if (next.size() >= core.size()) {
+            core.clear();  // unreachable (see above); fails S1
+            break;
+        }
+        core = std::move(next);
+    }
+    const U32 folded = alnum_fold_u(core);
+    static constexpr U32V kInter(kInterjections, std::size(kInterjections) - 1);
+    const char * reason = nullptr;
+    if (folded.empty()) {
+        reason = "S1";
+    } else if (core.size() > kPhraseMaxChars) {
+        reason = "S2";
+    } else if (folded.size() < 2 ||
+               std::all_of(folded.begin(), folded.end(), [](char32_t c) { return kInter.find(c) != U32V::npos; })) {
+        reason = "S3";
+    }
+    if (reason) {
+        if (why) {
+            *why = reason;
+        }
+        return std::string();
+    }
+    if (why) {
+        why->clear();
+    }
+    core.push_back(U'，');
+    return encode(core);
+}
+
+std::string continuation_note(const std::string & p) {
+    if (p.empty()) {
+        return std::string();
+    }
+    return "（你已经说出了「" + p + "」，请从这句话后面直接接着说，不要重复。）";
+}
+
+const char * dedup_outcome_name(DedupOutcome o) {
+    switch (o) {
+        case DedupOutcome::None: return "none";
+        case DedupOutcome::Hit: return "hit";
+        case DedupOutcome::ShortDrop: return "short_drop";
+        case DedupOutcome::Miss: return "miss";
+        case DedupOutcome::NoText: return "no_text";
+        case DedupOutcome::Failed: return "failed";
+    }
+    return "?";
+}
+
+bool is_dedup_skip(char32_t c) {
+    return is_space(c) || is_punct(c) || kMarkdown.find(c) != U32V::npos || kDedupClosing.find(c) != U32V::npos;
+}
+
+PhraseDedup::PhraseDedup(std::string phrase) : p_(alnum_fold(phrase)) {
+    state_ = p_.empty() ? State::Passing : State::Holding;
+}
+
+std::string PhraseDedup::push(const std::string & delta) {
+    if (state_ == State::Passing) {
+        if (diag_) {
+            diag_feed(delta);
+        }
+        return delta;
+    }
+    if (state_ == State::Skipping) {
+        return skip(delta);
+    }
+    if (outcome_ != DedupOutcome::None) {
+        return std::string();  // finish()/fail() already ended the stream while holding
+    }
+    held_ += delta;
+    const size_t np = p_.size();
+    while (folded_to_ < held_.size()) {
+        char32_t c;
+        bool cut = false;
+        const size_t len = utf8_unit(held_, folded_to_, c, &cut);
+        if (cut) {
+            break;  // an unfinished sequence at the end: wait for its bytes (as U+FFFD it is not alnum anyway)
+        }
+        const size_t before = h_.size();  // < np: a decision ends the loop
+        alnum_fold_append(c, h_);
+        folded_to_ += len;
+        for (size_t i = before; i < h_.size() && i < np; i++) {
+            if (h_[i] != p_[i]) {
+                return miss((int) i);
+            }
+        }
+        if (h_.size() > np) {
+            return miss((int) np);  // a casefold expansion straddling n (F13): h[0:n] == p
+        }
+        if (h_.size() == np) {
+            outcome_ = DedupOutcome::Hit;
+            state_ = State::Skipping;
+            const std::string rest = held_.substr(folded_to_);
+            drop_held();
+            return skip(rest);
+        }
+    }
+    return std::string();
+}
+
+void PhraseDedup::finish() {
+    if (state_ == State::Holding && outcome_ == DedupOutcome::None) {
+        outcome_ = h_.empty() ? DedupOutcome::NoText : DedupOutcome::ShortDrop;
+        drop_held();
+    }
+    diag_ = false;  // the stream is over: miss_contains keeps what it has seen
+    diag_buf_.clear();
+    skip_buf_.clear();  // an unfinished sequence the stream never completed (finish never releases, A4)
+}
+
+void PhraseDedup::fail() {
+    if (state_ == State::Holding && outcome_ == DedupOutcome::None) {
+        outcome_ = DedupOutcome::Failed;
+        drop_held();
+    }
+    diag_ = false;
+    diag_buf_.clear();
+    skip_buf_.clear();
+}
+
+std::string PhraseDedup::skip(const std::string & s) {
+    // the bytes of a sequence the previous delta cut off go in front (Holding's rule: wait for the rest)
+    std::string joined;
+    const std::string * in = &s;
+    if (!skip_buf_.empty()) {
+        joined = std::move(skip_buf_);
+        skip_buf_.clear();
+        joined += s;
+        in = &joined;
+    }
+    for (size_t i = 0; i < in->size();) {
+        char32_t c;
+        bool cut = false;
+        const size_t len = utf8_unit(*in, i, c, &cut);
+        if (cut) {
+            // an unfinished sequence at the end: a skip code point or not, only its next bytes tell
+            skip_buf_ = in->substr(i);
+            return std::string();
+        }
+        if (!is_dedup_skip(c)) {  // an invalid run (U+FFFD) is not in the set either
+            state_ = State::Passing;
+            return in->substr(i);
+        }
+        i += len;
+    }
+    return std::string();
+}
+
+std::string PhraseDedup::miss(int lcp) {
+    outcome_ = DedupOutcome::Miss;
+    state_ = State::Passing;
+    miss_lcp_ = lcp;
+    // miss_contains: keep folding from where the hold stopped, through later deltas, up to 2n code points
+    diag_ = true;
+    diag_fold_ = h_;
+    const std::string rest = held_.substr(folded_to_);
+    std::string out = std::move(held_);
+    drop_held();
+    diag_feed(rest);
+    return out;
+}
+
+void PhraseDedup::diag_feed(const std::string & bytes) {
+    const size_t want = 2 * p_.size();
+    diag_buf_ += bytes;
+    size_t i = 0;
+    while (i < diag_buf_.size() && diag_fold_.size() < want) {
+        char32_t c;
+        bool cut = false;
+        const size_t len = utf8_unit(diag_buf_, i, c, &cut);
+        if (cut) {
+            break;
+        }
+        alnum_fold_append(c, diag_fold_);
+        i += len;
+    }
+    diag_buf_.erase(0, i);
+    if (diag_fold_.size() >= want) {
+        diag_fold_.resize(want);
+        diag_ = false;
+        diag_buf_.clear();
+    }
+    miss_contains_ = diag_fold_.find(p_) != U32::npos;
+}
+
+void PhraseDedup::drop_held() {
+    held_.clear();
+    h_.clear();
+    folded_to_ = 0;
 }
 
 std::optional<std::vector<std::string>> parse_hotwords(const Json & raw) {

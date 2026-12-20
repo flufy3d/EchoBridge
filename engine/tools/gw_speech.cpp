@@ -6,6 +6,12 @@
 //   --speech-check cache [--talker GGUF] [--mmproj GGUF] [--voice-json FILE]           GPU
 //   --speech-check synth [--talker GGUF] [--mmproj GGUF] [--voice-json FILE] [--text S]... [--out WAV]
 //                        [--cancel-after-ms N] [--race N]                                GPU
+//   Phase 4, step 5 (phase4_interfaces.md §8.4, plan §8.2), all CPU (synthetic PCM, the synth seam, tables):
+//   --speech-check holes | capped | chunk_frames | abort_stats | classify | regression
+//   Phase 4 rev. 5, step 5b (phase4_interfaces.md §8.4a, A23, A24; plan §2.10a, §8.5):
+//   --speech-check trim                                                                CPU: the leading-silence trim
+//   --speech-check phrase_audio --texts T1,T2,... --count N --out RUN.jsonl            GPU: G-Q3 rev. 5 rows through
+//                        [--voice ID] [--fillers N] [--wav-dir DIR] [--talker/--mmproj]  the production worker + pacer
 //   any mode: --raw-dir DIR writes per-frame times / per-iteration numbers as DIR/<check>.json
 //
 // Every check prints one JSON line {"check", "pass", ...numbers}; the last line is the summary.  Exit 0 if
@@ -30,10 +36,13 @@
 #include "config.h"
 #include "speech.h"
 #include "tts.h"
+#include "voices.h"
+#include "wav.h"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -253,6 +262,14 @@ struct Recorder {
         return evs;
     }
 
+    // Moves the recorded calls out (step 5b phrase_audio: hundreds of hops, so the record is emptied per hop).
+    std::vector<Ev> take() {
+        std::lock_guard<std::mutex> lk(mu);
+        std::vector<Ev> out;
+        out.swap(evs);
+        return out;
+    }
+
     double first_frame_t(uint64_t g) {
         std::lock_guard<std::mutex> lk(mu);
         for (const auto & e : evs) {
@@ -393,6 +410,27 @@ std::vector<int16_t> pattern_pcm(size_t n, uint32_t seed) {
 void append_bytes(std::vector<uint8_t> & out, const std::vector<int16_t> & pcm) {
     const auto * p = reinterpret_cast<const uint8_t *>(pcm.data());
     out.insert(out.end(), p, p + pcm.size() * sizeof(int16_t));
+}
+
+// RMS of one 960-byte frame (480 s16 samples), computed here independently of speech.cpp (step 5b).
+double frame_rms_bytes(const uint8_t * f) {
+    double ss = 0;
+    for (size_t i = 0; i < kFrameBytes / 2; i++) {
+        int16_t s;
+        memcpy(&s, f + i * 2, 2);
+        ss += (double) s * (double) s;
+    }
+    return std::sqrt(ss / (double) (kFrameBytes / 2));
+}
+
+// Index of the first whole frame of `bytes` with RMS >= rms_min, or -1.
+int first_frame_at_least(const std::vector<uint8_t> & bytes, double rms_min) {
+    for (size_t i = 0; (i + 1) * kFrameBytes <= bytes.size(); i++) {
+        if (frame_rms_bytes(bytes.data() + i * kFrameBytes) >= rms_min) {
+            return (int) i;
+        }
+    }
+    return -1;
 }
 
 // Pushes one chunk the way the worker does with eb::Tts: a prefill, then the 2/4/8/12/25 codec-frame
@@ -1092,6 +1130,9 @@ struct Args {
     int hops = 3, ms_per_hop = 3000, abort_at_ms = 500, race = -1, cancel_after_ms = 300;
     int inflight = 200, worker_race = 300;
     bool gpu_requested = false;
+    // step 5b phrase_audio
+    std::string wav_dir, voice;
+    int count = 100, fillers = 6;
 };
 
 const std::vector<std::string> kHopTexts = {
@@ -1207,20 +1248,35 @@ void write_wav_s16(const std::string & path, const std::vector<uint8_t> & bytes)
     fclose(f);
 }
 
-// the shape gate of a hop that played to the end
+// the shape gate of a hop that played to the end.
+// Step 5b (rev. 5, D10), changed on purpose: the pacer drops the hop's leading silence before it queues anything
+// (whole 960-byte frames, HopStats::lead_trim_ms = 20 ms each), so the frames sent cover pcm_bytes minus the
+// trimmed bytes (before: pcm_bytes).  The trim's shape on real TTS audio is checked too: after a trim the sent
+// hop starts with exactly kLeadKeepFrames silent frames (RMS < kTrimAudibleRms) and frame kLeadKeepFrames is
+// audible; without one, the first audible frame is at most kLeadKeepFrames in.
 Json hop_shape(const HopRun & h, uint64_t pcm_bytes, bool & ok) {
-    const uint64_t want_frames = (pcm_bytes + kFrameBytes - 1) / kFrameBytes;
-    const uint64_t pad = want_frames * kFrameBytes - pcm_bytes;
+    const double trim_frames_f = h.hs.lead_trim_ms / 20.0;
+    const uint64_t trim_frames = (uint64_t) std::llround(std::max(0.0, trim_frames_f));
+    const bool trim_whole = std::fabs(trim_frames_f - (double) trim_frames) < 1e-9 && trim_frames * kFrameBytes <= pcm_bytes;
+    const uint64_t trimmed = std::min<uint64_t>(trim_frames * kFrameBytes, pcm_bytes);
+    const uint64_t sent_bytes = pcm_bytes - trimmed;
+    const uint64_t want_frames = (sent_bytes + kFrameBytes - 1) / kFrameBytes;
+    const uint64_t pad = want_frames * kFrameBytes - sent_bytes;
     bool pad_zero = h.v.bytes.size() == want_frames * kFrameBytes;
-    for (uint64_t i = pcm_bytes; pad_zero && i < h.v.bytes.size(); i++) {
+    for (uint64_t i = sent_bytes; pad_zero && i < h.v.bytes.size(); i++) {
         pad_zero = h.v.bytes[i] == 0;
     }
+    const int first_audible = first_frame_at_least(h.v.bytes, kTrimAudibleRms);
+    const bool trim_shape = trim_frames > 0 ? first_audible == kLeadKeepFrames
+                                            : (first_audible >= 0 && first_audible <= kLeadKeepFrames);
     const Cadence c = cadence(h.v.t_frames);
     const double first = h.v.t_frames.empty() ? -1 : h.v.t_frames[0] - h.t_submit;
     ok = h.result == HopResult::Done && (uint64_t) h.v.frames == want_frames && h.hs.frames == h.v.frames && pad_zero &&
          h.v.started == 1 && h.v.started_then_frame0 && h.v.started_to_frame0_ms < 1.0 && h.v.done == 1 &&
-         h.v.done_is_last && h.v.calls == h.v.frames + 2 && cadence_ok(c, h.hs.underruns);
-    return Json{{"result", hop_name(h.result)}, {"pcm_bytes", pcm_bytes}, {"frames", h.v.frames},
+         h.v.done_is_last && h.v.calls == h.v.frames + 2 && cadence_ok(c, h.hs.underruns) && trim_whole && trim_shape;
+    return Json{{"result", hop_name(h.result)}, {"pcm_bytes", pcm_bytes}, {"lead_trim_ms", r2(h.hs.lead_trim_ms)},
+                {"trimmed_bytes", trimmed}, {"sent_pcm_bytes", sent_bytes}, {"first_audible_frame_sent", first_audible},
+                {"trim_shape_ok", trim_shape}, {"frames", h.v.frames},
                 {"want_frames", want_frames}, {"pad_bytes", pad}, {"pad_zero", pad_zero},
                 {"started_then_frame0", h.v.started_then_frame0}, {"started_to_frame0_ms", r2(h.v.started_to_frame0_ms)},
                 {"done", h.v.done}, {"done_is_last", h.v.done_is_last},
@@ -1768,6 +1824,1325 @@ void worker_race_cpu(int iterations) {
     w.stop();
 }
 
+// ---- phase 4, step 5 (phase4_interfaces.md §5.3, §8.4; plan §8.2): HopStats holes, stall_max_ms,
+// chunk_frames, capped, last_frame_at, abort(gen, &st), classify_dead_air ------------------------------
+//
+// Lateness is measured against the pacer's own deadline (F34): the checks allow +-25 ms (kHoleTolMs).  A
+// "no stall" hop still has a stall_max_ms of the timer's wake jitter (a frame is sent after its deadline
+// and timed after the send), so "stall_max_ms = 0" is checked as < kJitterMs and the value is printed.
+
+constexpr double kHoleTolMs = 25.0;
+constexpr double kJitterMs = 5.0;
+
+double tp_ms(Clock::time_point tp) {
+    return std::chrono::duration<double, std::milli>(tp - g_t0).count();
+}
+
+Json holes_json(const HopStats & hs) {
+    Json a = Json::array();
+    for (const FrameHole & h : hs.holes) {
+        a.push_back({{"start_ms", r2(tp_ms(h.start))}, {"ms", r2(h.ms)}, {"frame", h.frame}});
+    }
+    return a;
+}
+
+Json stats_json(const HopStats & hs) {
+    return Json{{"frames", hs.frames}, {"underruns", hs.underruns}, {"first_frame_ms", r2(hs.first_frame_ms)},
+                {"stall_max_ms", r2(hs.stall_max_ms)}, {"holes", holes_json(hs)}, {"chunk_frames", hs.chunk_frames},
+                {"capped", hs.capped},
+                {"last_frame_at_ms", hs.last_frame_at == Clock::time_point{} ? -1.0 : r2(tp_ms(hs.last_frame_at))},
+                {"lead_trim_ms", r2(hs.lead_trim_ms)}};
+}
+
+int accepted_frames(Recorder & rec, uint64_t g) {
+    return view(rec.snapshot(), g).frames;
+}
+
+// The recorded (sink) time of accepted frame idx of g, or -1e9 if it was not sent: a check that uses it then
+// fails on its tolerance instead of throwing.
+double frame_t(Recorder & rec, uint64_t g, size_t idx) {
+    const HopView v = view(rec.snapshot(), g);
+    return idx < v.t_frames.size() ? v.t_frames[idx] : -1e9;
+}
+
+// Pushes `pcm` as one chunk at once, then waits until `frames` frames of g were accepted.
+bool push_and_play(Recorder & rec, Pacer & p, uint64_t g, const std::vector<int16_t> & pcm, int frames) {
+    if (!p.push_pcm(g, pcm.data(), pcm.size())) {
+        return false;
+    }
+    return wait_until([&] { return accepted_frames(rec, g) >= frames; }, 5000);
+}
+
+// holes: a push delayed 400 ms mid-hop gives one hole of 400 +- 25 ms at the late frame's scheduled time with
+// that frame's index; 250 ms gives none; a hop with only the first-frame wait gives none (underruns 1); a
+// slow finish_hop gives none on the padded tail.
+void speech_holes() {
+    // (a) chunk 1 = 10 full frames; chunk 2 arrives 400 ms after frame 10's scheduled time.  (d) the same
+    // with 250 ms: below kDeadAirMs, so only stall_max_ms moves.
+    for (const double delay : {400.0, 250.0}) {
+        Recorder rec;
+        auto pacer = rec.make();
+        const uint64_t g = 1;
+        const auto c1 = pattern_pcm(480 * 10, 1);
+        const auto c2 = pattern_pcm(480 * 10, 2);
+        rec.begin(*pacer, g);
+        pacer->chunk_queued(g);
+        pacer->chunk_queued(g);
+        const bool played = push_and_play(rec, *pacer, g, c1, 10);
+        pacer->chunk_done(g, true);
+        const double want_start = frame_t(rec, g, 9) + 20.0;   // frame 10's deadline: frame 9's + one interval
+        sleep_ms(want_start + delay - now_ms());
+        pacer->push_pcm(g, c2.data(), c2.size());
+        pacer->chunk_done(g, true);
+        HopStats hs;
+        HopResult r;
+        {
+            Arm a("speech_holes delayed push", 10);
+            r = pacer->finish_hop(g, &hs);
+        }
+        const HopView v = view(rec.snapshot(), g);
+        bool hole_ok;
+        Json extra = Json::object();
+        if (delay >= kDeadAirMs) {
+            const FrameHole * h = hs.holes.size() == 1 ? &hs.holes[0] : nullptr;
+            const double sent_at = v.t_frames.size() > 10 ? v.t_frames[10] : -1;
+            hole_ok = h && h->frame == 10 && std::fabs(h->ms - delay) <= kHoleTolMs &&
+                      std::fabs(tp_ms(h->start) - want_start) <= kHoleTolMs &&
+                      std::fabs(hs.stall_max_ms - delay) <= kHoleTolMs && sent_at > 0 &&
+                      std::fabs(tp_ms(h->start) + h->ms - sent_at) <= kJitterMs;
+            extra = {{"want_start_ms", r2(want_start)}, {"late_frame_sink_ms", r2(sent_at)},
+                     {"start_minus_want_ms", h ? r2(tp_ms(h->start) - want_start) : -1.0},
+                     {"start_plus_ms_minus_sink_ms", h ? r2(tp_ms(h->start) + h->ms - sent_at) : -1.0}};
+        } else {
+            hole_ok = hs.holes.empty() && std::fabs(hs.stall_max_ms - delay) <= kHoleTolMs;
+        }
+        const bool pass = played && r == HopResult::Done && hs.frames == 20 && v.frames == 20 && hole_ok &&
+                          std::fabs(tp_ms(hs.last_frame_at) - v.t_frames.back()) <= kJitterMs &&
+                          hs.chunk_frames == std::vector<int>{10, 20} && hs.capped.empty();
+        Json j = {{"check", delay >= kDeadAirMs ? "holes_delayed_push_400" : "holes_delayed_push_250_no_hole"},
+                  {"pass", pass}, {"delay_ms", delay}, {"result", hop_name(r)}, {"stats", stats_json(hs)}};
+        j.update(extra);
+        report(j);
+    }
+    // (b) only the first-frame wait: 350 ms before any PCM, then 20 frames at once
+    {
+        Recorder rec;
+        auto pacer = rec.make();
+        const uint64_t g = 1;
+        const auto c = pattern_pcm(480 * 20, 3);
+        rec.begin(*pacer, g);
+        pacer->chunk_queued(g);
+        sleep_ms(350);
+        pacer->push_pcm(g, c.data(), c.size());
+        pacer->chunk_done(g, true);
+        HopStats hs;
+        HopResult r;
+        {
+            Arm a("speech_holes first-frame wait", 10);
+            r = pacer->finish_hop(g, &hs);
+        }
+        const bool pass = r == HopResult::Done && hs.frames == 20 && hs.holes.empty() && hs.stall_max_ms < kJitterMs &&
+                          hs.underruns == 1 && hs.first_frame_ms >= 340.0;
+        report({{"check", "holes_first_frame_wait_only"}, {"pass", pass}, {"result", hop_name(r)},
+                {"stall_max_ms_below", kJitterMs}, {"stats", stats_json(hs)}});
+    }
+    // (c) a slow finish_hop: 5 full frames + 480 B; finish_hop 500 ms after frame 4, so the padded tail is
+    // ~480 ms behind its deadline and is not a hole
+    {
+        Recorder rec;
+        auto pacer = rec.make();
+        const uint64_t g = 1;
+        const auto c = pattern_pcm(480 * 5 + 240, 4);
+        rec.begin(*pacer, g);
+        pacer->chunk_queued(g);
+        const bool played = push_and_play(rec, *pacer, g, c, 5);
+        pacer->chunk_done(g, true);
+        sleep_ms(500);
+        HopStats hs;
+        HopResult r;
+        {
+            Arm a("speech_holes slow finish", 10);
+            r = pacer->finish_hop(g, &hs);
+        }
+        const HopView v = view(rec.snapshot(), g);
+        const double tail_gap = v.t_frames.size() == 6 ? v.t_frames[5] - v.t_frames[4] : -1;
+        const bool pass = played && r == HopResult::Done && hs.frames == 6 && v.frames == 6 && hs.holes.empty() &&
+                          hs.stall_max_ms < kJitterMs && tail_gap >= 400.0 &&
+                          std::fabs(tp_ms(hs.last_frame_at) - v.t_frames.back()) <= kJitterMs &&
+                          hs.chunk_frames == std::vector<int>{5};
+        report({{"check", "holes_padded_tail_excluded"}, {"pass", pass}, {"result", hop_name(r)},
+                {"tail_frame_after_frame4_ms", r2(tail_gap)}, {"stats", stats_json(hs)}});
+    }
+}
+
+// capped: a synth-seam job that ends at the frame cap without EOS puts its ordinal into capped; EOS jobs, LRU
+// hits and the pin do not; ordinals follow chunk_done order and restart at begin_hop.  chunk_frames is the
+// cumulative floor(bytes / 960) (the fake's PCM is whole codec frames, 3840 B each).
+void speech_capped() {
+    FakeTts fake;
+    fake.frame_ms = 0;
+    const std::string a = "第一句话。", b = "这一句停不下来。", c = "第三句也说完了。";
+    fake.no_eos_always.insert(b);
+    TtsWorker w(std::make_unique<Tts>(), "v0", false);
+    use_fake(w, fake);
+    const bool pinned = w.pin_greeting("v0");   // the loader's pin (EOS): the greeting is then a pinned hit
+    w.start();
+    Recorder rec;
+    rec.keep_bytes = false;
+    auto pacer = rec.make();
+    uint64_t g = 0;
+    auto want_cf = [](const std::vector<std::string> & texts) {
+        std::vector<int> v;
+        int sum = 0;
+        for (const auto & t : texts) {
+            sum += FakeTts::frames_for(t) * 1920 * 2 / (int) kFrameBytes;
+            v.push_back(sum);
+        }
+        return v;
+    };
+    struct Case {
+        const char * name;
+        std::vector<std::string> chunks;
+        std::vector<int> want_capped;
+    };
+    const std::vector<Case> cases = {
+        {"cap_at_1_and_3", {a, b, c, b}, {1, 3}},
+        {"lru_hit_then_cap", {a, b}, {1}},   // a is an LRU hit now: never capped
+        {"cap_at_0_restarts_per_hop", {b}, {0}},
+        {"eos_only", {c, a}, {}},
+        {"greeting_pin_then_cap", {kGreeting, b}, {1}},
+    };
+    bool all = pinned;
+    Json out = Json::object();
+    for (const Case & k : cases) {
+        const HopRun h = run_hop(w, rec, pacer, ++g, "v0", k.chunks, 10);
+        const bool cf_ok = h.hs.chunk_frames == want_cf(k.chunks);
+        const bool ok = h.result == HopResult::Done && h.hs.capped == k.want_capped && cf_ok;
+        all = all && ok;
+        out[k.name] = Json{{"ok", ok}, {"capped", h.hs.capped}, {"want_capped", k.want_capped},
+                           {"chunk_frames", h.hs.chunk_frames}, {"want_chunk_frames", want_cf(k.chunks)},
+                           {"frames", h.hs.frames}, {"result", hop_name(h.result)}};
+    }
+    report({{"check", "capped_ordinals"}, {"pass", all}, {"greeting_pinned", pinned}, {"cases", out}});
+    w.stop();
+}
+
+// chunk_frames: the cumulative floor(bytes / 960) at each chunk_done.  A first chunk of 960 k + 480 B gives
+// entry k; its last 480 B ride in frame k with the next chunk's first 480 B, and a delayed second chunk gives
+// its hole at frame k.  Then a random property over many hops (read through abort(gen, &st), no playout).
+void speech_chunk_frames() {
+    {
+        Recorder rec;
+        auto pacer = rec.make();
+        const uint64_t g = 1;
+        const int k = 12;
+        const auto c1 = pattern_pcm(480 * k + 240, 11);   // 960 k + 480 B
+        const auto c2 = pattern_pcm(480 * 7 + 120, 12);   // 960 * 7 + 240 B
+        const auto c3 = pattern_pcm(480 * 2 + 150, 13);   // 960 * 2 + 300 B
+        std::vector<uint8_t> pushed;
+        append_bytes(pushed, c1);
+        append_bytes(pushed, c2);
+        append_bytes(pushed, c3);
+        rec.begin(*pacer, g);
+        for (int i = 0; i < 3; i++) {
+            pacer->chunk_queued(g);
+        }
+        const bool played = push_and_play(rec, *pacer, g, c1, k);
+        pacer->chunk_done(g, true);
+        const double want_start = frame_t(rec, g, (size_t) k - 1) + 20.0;   // frame k's deadline
+        sleep_ms(want_start + 400.0 - now_ms());
+        pacer->push_pcm(g, c2.data(), c2.size());
+        pacer->chunk_done(g, true);
+        pacer->push_pcm(g, c3.data(), c3.size());
+        pacer->chunk_done(g, true);
+        HopStats hs;
+        HopResult r;
+        {
+            Arm a("speech_chunk_frames junction", 10);
+            r = pacer->finish_hop(g, &hs);
+        }
+        const HopView v = view(rec.snapshot(), g);
+        const size_t b1 = c1.size() * 2, b12 = b1 + c2.size() * 2, b123 = b12 + c3.size() * 2;
+        const std::vector<int> want_cf = {(int) (b1 / kFrameBytes), (int) (b12 / kFrameBytes), (int) (b123 / kFrameBytes)};
+        // frame k carries c1's last 480 B and c2's first 480 B
+        bool junction_bytes = v.bytes.size() >= (size_t) (k + 1) * kFrameBytes;
+        for (size_t i = 0; junction_bytes && i < kFrameBytes; i++) {
+            junction_bytes = v.bytes[(size_t) k * kFrameBytes + i] == pushed[(size_t) k * kFrameBytes + i];
+        }
+        const bool mixed = (size_t) k * kFrameBytes < b1 && b1 < (size_t) (k + 1) * kFrameBytes;
+        const FrameHole * h = hs.holes.size() == 1 ? &hs.holes[0] : nullptr;
+        const size_t want_frames = (b123 + kFrameBytes - 1) / kFrameBytes;
+        const bool pass = played && r == HopResult::Done && hs.chunk_frames == want_cf && want_cf[0] == k && mixed &&
+                          junction_bytes && h && h->frame == k && std::fabs(h->ms - 400.0) <= kHoleTolMs &&
+                          std::fabs(tp_ms(h->start) - want_start) <= kHoleTolMs && (size_t) hs.frames == want_frames &&
+                          (size_t) v.frames == want_frames;
+        report({{"check", "chunk_frames_junction_frame"}, {"pass", pass}, {"result", hop_name(r)},
+                {"chunk_bytes", {b1, b12 - b1, b123 - b12}}, {"want_chunk_frames", want_cf},
+                {"junction_frame_mixes_chunks_0_1", mixed}, {"junction_frame_bytes_identical", junction_bytes},
+                {"want_frames", want_frames}, {"stats", stats_json(hs)}});
+    }
+    // property: random chunk sizes pushed in random pieces; chunk_frames[i] == floor(cumulative bytes / 960)
+    {
+        Recorder rec;
+        rec.keep_bytes = false;
+        auto pacer = rec.make();
+        std::mt19937 rng(20261220);
+        int bad = 0, hops = 0, entries = 0, mixed_junctions = 0;
+        Json first_bad = nullptr;
+        for (uint64_t g = 1; g <= 300; g++) {
+            hops++;
+            rec.begin(*pacer, g);
+            const int n_chunks = 1 + (int) (rng() % 5);
+            std::vector<int> want;
+            size_t cum = 0;
+            for (int i = 0; i < n_chunks; i++) {
+                pacer->chunk_queued(g);
+            }
+            for (int i = 0; i < n_chunks; i++) {
+                const size_t samples = 1 + rng() % 3000;
+                const auto pcm = pattern_pcm(samples, (uint32_t) (g * 16 + (uint64_t) i));
+                size_t o = 0;
+                while (o < pcm.size()) {
+                    const size_t n = std::min(pcm.size() - o, (size_t) (1 + rng() % 700));
+                    pacer->push_pcm(g, pcm.data() + o, n);
+                    o += n;
+                }
+                cum += samples * 2;
+                mixed_junctions += cum % kFrameBytes != 0 ? 1 : 0;
+                want.push_back((int) (cum / kFrameBytes));
+                pacer->chunk_done(g, true, i % 3 == 1);
+            }
+            HopStats st;
+            {
+                std::lock_guard<std::mutex> lk(rec.mu);
+                pacer->abort(g, &st);
+            }
+            std::vector<int> want_capped;
+            for (int i = 1; i < n_chunks; i += 3) {
+                want_capped.push_back(i);
+            }
+            entries += (int) st.chunk_frames.size();
+            if (st.chunk_frames != want || st.capped != want_capped) {
+                if (bad++ == 0) {
+                    first_bad = {{"hop", g}, {"got", st.chunk_frames}, {"want", want}, {"capped", st.capped},
+                                 {"want_capped", want_capped}};
+                }
+            }
+        }
+        report({{"check", "chunk_frames_property"}, {"pass", bad == 0 && entries > 0}, {"hops", hops},
+                {"entries", entries}, {"entries_with_remainder", mixed_junctions}, {"mismatches", bad},
+                {"first_mismatch", first_bad}});
+    }
+}
+
+// abort_stats: abort(gen, &st) fills frames, holes, chunk_frames and last_frame_at for the live gen (and for
+// the current gen after its hop ended), and leaves st untouched for a stale or never-begun gen.
+void speech_abort_stats() {
+    Recorder rec;
+    auto pacer = rec.make();
+    auto abort_out = [&](uint64_t g, HopStats * st) {
+        std::lock_guard<std::mutex> lk(rec.mu);   // as the session does, under Session::mu
+        pacer->abort(g, st);
+    };
+    HopStats sentinel;
+    sentinel.frames = -7;
+    sentinel.stall_max_ms = -1;
+    sentinel.chunk_frames = {-1};
+    auto untouched = [&](const HopStats & st) {
+        return st.frames == -7 && st.stall_max_ms == -1 && st.chunk_frames == std::vector<int>{-1} && st.holes.empty();
+    };
+    // live: 10 frames, a 400 ms gap, 10 more frames of a chunk that has not ended; abort while the pacer waits
+    // for PCM (no sink call in flight), so the recorded frames and the stats agree exactly
+    const auto c1 = pattern_pcm(480 * 10, 21), c2 = pattern_pcm(480 * 10, 22);
+    rec.begin(*pacer, 1);
+    pacer->chunk_queued(1);
+    pacer->chunk_queued(1);
+    bool played = push_and_play(rec, *pacer, 1, c1, 10);
+    pacer->chunk_done(1, true);
+    const double want_start = frame_t(rec, 1, 9) + 20.0;
+    sleep_ms(want_start + 400.0 - now_ms());
+    played = played && push_and_play(rec, *pacer, 1, c2, 20);
+    sleep_ms(60);   // the pacer is now waiting for chunk 2's end (no PCM, not finishing)
+    HopStats live;
+    abort_out(1, &live);
+    HopResult r1;
+    {
+        Arm a("speech_abort_stats finish(1)", 5);
+        r1 = pacer->finish_hop(1);
+    }
+    const HopView v1 = view(rec.snapshot(), 1);
+    const bool live_ok = played && r1 == HopResult::Aborted && live.frames == 20 && v1.frames == 20 &&
+                         live.holes.size() == 1 && live.holes[0].frame == 10 &&
+                         std::fabs(live.holes[0].ms - 400.0) <= kHoleTolMs &&
+                         std::fabs(tp_ms(live.last_frame_at) - v1.t_frames.back()) <= kJitterMs &&
+                         live.chunk_frames == std::vector<int>{10} && live.capped.empty();
+    report({{"check", "abort_stats_live_gen"}, {"pass", live_ok}, {"finish_after_abort", hop_name(r1)},
+            {"recorded_frames", v1.frames}, {"last_sink_ms", v1.t_frames.empty() ? -1.0 : r2(v1.t_frames.back())},
+            {"stats", stats_json(live)}});
+
+    // stale: hop 2 begins, then abort(1, &st) leaves st as it was (and does not touch hop 2)
+    rec.begin(*pacer, 2);
+    HopStats stale = sentinel;
+    abort_out(1, &stale);
+    // never begun (gen 0): untouched as well
+    HopStats never_begun = sentinel;
+    {
+        Recorder rec0;
+        auto p0 = rec0.make();
+        std::lock_guard<std::mutex> lk(rec0.mu);
+        p0->abort(0, &never_begun);
+    }
+    // the current gen after its hop ended Done: the same stats finish_hop returned
+    const auto c3 = pattern_pcm(480 * 5 + 100, 23);
+    pacer->chunk_queued(2);
+    pacer->push_pcm(2, c3.data(), c3.size());
+    pacer->chunk_done(2, true);
+    HopStats fh;
+    HopResult r2res;
+    {
+        Arm a("speech_abort_stats finish(2)", 5);
+        r2res = pacer->finish_hop(2, &fh);
+    }
+    HopStats ended;
+    abort_out(2, &ended);
+    const bool ended_ok = r2res == HopResult::Done && ended.frames == fh.frames && fh.frames == 6 &&
+                          ended.chunk_frames == fh.chunk_frames && ended.last_frame_at == fh.last_frame_at &&
+                          ended.holes.size() == fh.holes.size();
+    const bool pass = untouched(stale) && untouched(never_begun) && ended_ok;
+    report({{"check", "abort_stats_stale_and_ended"}, {"pass", pass}, {"stale_gen_untouched", untouched(stale)},
+            {"never_begun_untouched", untouched(never_begun)}, {"hop2_result", hop_name(r2res)},
+            {"ended_gen_equals_finish_hop", ended_ok}, {"ended_stats", stats_json(ended)}});
+}
+
+// classify: table cases for classify_dead_air (A6), every class and every rule boundary.
+void speech_classify() {
+    using std::chrono::microseconds;
+    const Clock::time_point T{std::chrono::seconds(1000)};
+    auto at = [&](double ms) { return T + microseconds((int64_t) std::llround(ms * 1000.0)); };
+    struct Case {
+        explicit Case(const char * n) : name(n) {}
+        const char * name;
+        bool null_stats = false;
+        int frames = 100;
+        std::vector<FrameHole> holes;
+        std::vector<int> chunk_frames;
+        std::vector<int> capped;
+        double last_frame_ms = 2000;
+        bool phrase = true;
+        double release_ms = -1;   // < 0: absent
+        bool clean = true;
+        double failed_ms = -1;    // < 0: absent
+        std::array<int, kDeadAirClasses> want{};   // wait_ok wait_retried gateway fail runaway
+    };
+    auto hole = [&](double start_ms, int frame) { return FrameHole{at(start_ms), 350.0, frame}; };
+    std::vector<Case> cases;
+    auto add = [&](Case c) { cases.push_back(std::move(c)); };
+    {
+        Case c{"null_stats"};
+        c.null_stats = true;
+        c.failed_ms = 9000;
+        add(c);
+    }
+    { Case c{"no_holes_completed"}; c.chunk_frames = {40, 80}; c.release_ms = 900; add(c); }
+    // fail: t_failed - (last_frame_at + 20 ms) >= 300
+    { Case c{"fail_tail_300_boundary"}; c.last_frame_ms = 1000; c.failed_ms = 1320; c.want = {0, 0, 0, 1, 0}; add(c); }
+    { Case c{"fail_tail_299_9"}; c.last_frame_ms = 1000; c.failed_ms = 1319.9; add(c); }
+    { Case c{"fail_frames_0"}; c.frames = 0; c.last_frame_ms = 0; c.failed_ms = 5000; c.phrase = false; add(c); }
+    // runaway: ordinal 0 in capped, P spoken
+    { Case c{"runaway_ordinal_0"}; c.chunk_frames = {40, 80}; c.capped = {0}; c.want = {0, 0, 0, 0, 1}; add(c); }
+    { Case c{"runaway_ordinal_1_only"}; c.chunk_frames = {40, 80}; c.capped = {1}; add(c); }
+    { Case c{"runaway_ordinal_0_no_phrase"}; c.phrase = false; c.chunk_frames = {40, 80}; c.capped = {0}; add(c); }
+    // holes with P spoken (rev. 4 junction rule)
+    {
+        Case c{"p_hole_inside_p_before_release"};
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(500, 20)};
+        c.release_ms = 900;
+        c.want = {0, 0, 1, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_hole_last_p_frame_before_release"};
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(800, 39)};
+        c.release_ms = 900;
+        c.want = {0, 0, 1, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_junction_before_release_clean"};
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(800, 40)};
+        c.release_ms = 900;
+        c.want = {1, 0, 0, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_junction_before_release_not_clean"};
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(800, 40)};
+        c.release_ms = 900;
+        c.clean = false;
+        c.want = {0, 1, 0, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_junction_after_release"};
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(950, 40)};
+        c.release_ms = 900;
+        c.want = {0, 0, 1, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_junction_start_equals_release"};
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(900, 40)};
+        c.release_ms = 900;
+        c.want = {0, 0, 1, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_chunk_frames_empty_before_release"};
+        c.holes = {hole(800, 40)};
+        c.release_ms = 900;
+        c.want = {0, 0, 1, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_no_release_clean"};
+        c.chunk_frames = {40};
+        c.holes = {hole(1500, 45)};
+        c.want = {1, 0, 0, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_no_release_not_clean"};
+        c.chunk_frames = {40};
+        c.holes = {hole(1500, 45)};
+        c.clean = false;
+        c.want = {0, 1, 0, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"p_after_junction_before_release"};   // the literal rule: frame > chunk_frames[0], start < release
+        c.chunk_frames = {40, 80};
+        c.holes = {hole(800, 41)};
+        c.release_ms = 900;
+        c.want = {1, 0, 0, 0, 0};
+        add(c);
+    }
+    // P = "": no junction; holes come after the release (only released text makes frames)
+    {
+        Case c{"no_phrase_holes_after_release"};
+        c.phrase = false;
+        c.chunk_frames = {30, 50};
+        c.holes = {hole(1300, 10), hole(1700, 35)};
+        c.release_ms = 1000;
+        c.want = {0, 0, 2, 0, 0};
+        add(c);
+    }
+    {
+        Case c{"no_phrase_hole_before_release_literal_rule"};   // unreachable in a session; the rule as written
+        c.phrase = false;
+        c.chunk_frames = {30};
+        c.holes = {hole(900, 10)};
+        c.release_ms = 1000;
+        c.clean = false;
+        c.want = {0, 1, 0, 0, 0};
+        add(c);
+    }
+    // first-rule order and independence of the three rules
+    {
+        Case c{"mixed_all_rules"};
+        c.chunk_frames = {40, 70, 90};
+        c.capped = {0, 2};
+        c.holes = {hole(400, 10), hole(1100, 40), hole(1500, 75)};
+        c.release_ms = 1200;
+        c.last_frame_ms = 2000;
+        c.failed_ms = 2500;
+        c.want = {1, 0, 2, 1, 1};
+        add(c);
+    }
+    bool all = true;
+    Json out = Json::object();
+    for (const Case & c : cases) {
+        HopStats st;
+        st.frames = c.frames;
+        st.holes = c.holes;
+        st.chunk_frames = c.chunk_frames;
+        st.capped = c.capped;
+        st.last_frame_at = c.frames > 0 ? at(c.last_frame_ms) : Clock::time_point{};
+        DeadAirInput in;
+        in.st = c.null_stats ? nullptr : &st;
+        in.phrase_spoken = c.phrase;
+        if (c.release_ms >= 0) {
+            in.t_release = at(c.release_ms);
+        }
+        in.clean_request = c.clean;
+        if (c.failed_ms >= 0) {
+            in.t_failed = at(c.failed_ms);
+        }
+        const DeadAirCounts got = classify_dead_air(in);
+        int want_total = 0;
+        bool ok = true;
+        Json gj = Json::object(), wj = Json::object();
+        for (int k = 0; k < kDeadAirClasses; k++) {
+            const char * name = dead_air_class_name((DeadAirClass) k);
+            gj[name] = got.n[k];
+            wj[name] = c.want[(size_t) k];
+            want_total += c.want[(size_t) k];
+            ok = ok && got.n[k] == c.want[(size_t) k];
+        }
+        ok = ok && got.total() == want_total;
+        all = all && ok;
+        out[c.name] = Json{{"ok", ok}, {"got", gj}, {"want", wj}};
+    }
+    // the tokens are part of the contract (logs, JSON, /metrics labels)
+    const std::vector<std::string> want_names = {"wait_ok", "wait_retried", "gateway", "fail", "runaway"};
+    bool names_ok = true;
+    for (int k = 0; k < kDeadAirClasses; k++) {
+        names_ok = names_ok && want_names[(size_t) k] == dead_air_class_name((DeadAirClass) k);
+    }
+    report({{"check", "classify_dead_air_table"}, {"pass", all && names_ok}, {"cases_n", cases.size()},
+            {"names_ok", names_ok}, {"cases", out}});
+}
+
+// regression: the greeting is still served from its pin (pinned_hits +1, no synth call), also under an
+// unknown voice id (resolved to the default), with the new stats in place.
+void speech_regression() {
+    FakeTts fake;
+    fake.frame_ms = 0;
+    TtsWorker w(std::make_unique<Tts>(), "v0", false);
+    use_fake(w, fake);
+    TtsStats pst;
+    const bool pinned = w.pin_greeting("v0", &pst);
+    w.start();
+    Recorder rec;
+    auto pacer = rec.make();
+    const int calls0 = fake.calls.load();
+    const HopRun h = run_hop(w, rec, pacer, 1, "v0", {kGreeting}, 10);
+    const HopRun hu = run_hop(w, rec, pacer, 2, "no_such_voice", {kGreeting}, 10);
+    const uint64_t pin_bytes = h.after.pcm_bytes - h.before.pcm_bytes;
+    const bool pass = pinned && w.usable("v0") && h.result == HopResult::Done && hu.result == HopResult::Done &&
+                      h.after.pinned_hits == h.before.pinned_hits + 1 && hu.after.pinned_hits == hu.before.pinned_hits + 1 &&
+                      fake.calls.load() == calls0 && h.after.synth_ok == h.before.synth_ok &&
+                      h.hs.chunk_frames == std::vector<int>{(int) (pin_bytes / kFrameBytes)} && h.hs.capped.empty() &&
+                      h.hs.holes.empty() && !h.v.bytes.empty() && h.v.bytes == hu.v.bytes;
+    report({{"check", "regression_greeting_pin"}, {"pass", pass}, {"pinned", pinned}, {"synth_calls_after_pin",
+            fake.calls.load() - calls0}, {"pinned_hits", h.after.pinned_hits}, {"pin_bytes", pin_bytes},
+            {"first_frame_ms_after_submit", r2(h.v.t_frames.empty() ? -1 : h.v.t_frames[0] - h.t_submit)},
+            {"unknown_voice_same_bytes", h.v.bytes == hu.v.bytes}, {"stats", stats_json(h.hs)}});
+    w.stop();
+}
+
+// ---- phase 4 rev. 5, step 5b (phase4_interfaces.md §8.4a, A23; plan §2.10a, D10): the leading-silence trim ---
+//
+// Every hop below is checked against a reference computed offline on the hop's whole byte stream, independently
+// of the streaming code in speech.cpp (frame_rms_bytes, frames from byte 0): the onset is the first whole frame
+// with RMS >= kTrimAudibleRms; trimmed = max(0, onset - kLeadKeepFrames) frames; a hop with no audible whole
+// frame keeps its last kLeadKeepFrames whole frames and the remainder (the all-silent-hop release).  Sent =
+// the bytes from trimmed * 960 on, zero-padded to whole frames (the padded tail).  chunk_frames counts queued
+// (post-trim) bytes: 0 while the onset frame is not complete, else cumulative bytes - trimmed bytes.  Push
+// sizes are in samples (push_pcm's unit), so "odd sizes" 1, 479, 961 ... are 2, 958, 1922 ... bytes.
+
+// uniform noise in [-amp, amp]; amp <= 120 gives an RMS of about 69 (amp / sqrt(3)), well below 100
+std::vector<int16_t> quiet_pcm(size_t n, int amp, uint32_t seed) {
+    std::vector<int16_t> v(n);
+    std::mt19937 rng(seed * 7919u + 17u);
+    std::uniform_int_distribution<int> d(-amp, amp);
+    for (auto & x : v) {
+        x = (int16_t) d(rng);
+    }
+    return v;
+}
+
+std::vector<int16_t> const_pcm(size_t n, int16_t value, bool alternate) {
+    std::vector<int16_t> v(n, value);
+    if (alternate) {
+        for (size_t i = 1; i < n; i += 2) {
+            v[i] = (int16_t) -value;
+        }
+    }
+    return v;
+}
+
+std::vector<int16_t> join_pcm(const std::vector<std::vector<int16_t>> & parts) {
+    std::vector<int16_t> out;
+    for (const auto & p : parts) {
+        out.insert(out.end(), p.begin(), p.end());
+    }
+    return out;
+}
+
+struct TrimRef {
+    int onset = -1;             // first audible whole frame, -1: none
+    size_t trim_frames = 0;
+    std::vector<uint8_t> sent;  // what the sink must receive, padded tail included
+};
+
+TrimRef trim_ref(const std::vector<uint8_t> & bytes) {
+    TrimRef r;
+    const size_t nfull = bytes.size() / kFrameBytes;
+    const size_t keep = (size_t) kLeadKeepFrames;
+    r.onset = first_frame_at_least(bytes, kTrimAudibleRms);
+    if (r.onset >= 0) {
+        r.trim_frames = (size_t) r.onset > keep ? (size_t) r.onset - keep : 0;
+    } else {
+        r.trim_frames = nfull > keep ? nfull - keep : 0;
+    }
+    r.sent.assign(bytes.begin() + (std::ptrdiff_t) (r.trim_frames * kFrameBytes), bytes.end());
+    r.sent.resize((r.sent.size() + kFrameBytes - 1) / kFrameBytes * kFrameBytes, 0);
+    return r;
+}
+
+// queued (post-trim) bytes once the first `cum` bytes of the hop were pushed: what chunk_frames counts
+size_t trim_ref_queued(const TrimRef & r, size_t cum) {
+    if (r.onset >= 0 && cum >= ((size_t) r.onset + 1) * kFrameBytes) {
+        return cum - r.trim_frames * kFrameBytes;
+    }
+    return 0;
+}
+
+struct TrimHop {
+    HopResult r = HopResult::Aborted;
+    HopStats hs;
+    HopView v;
+    std::vector<uint8_t> pushed;
+    std::vector<size_t> cum;   // cumulative pushed bytes at each chunk_done
+};
+
+// One hop: each chunk pushed in pieces cycling over `pieces` (samples; empty: one push per chunk), chunk_done
+// after each, then finish_hop.
+TrimHop trim_play(Recorder & rec, Pacer & p, uint64_t g, const std::vector<std::vector<int16_t>> & chunks,
+                  const std::vector<size_t> & pieces, const std::string & label) {
+    TrimHop t;
+    rec.begin(p, g);
+    for (size_t i = 0; i < chunks.size(); i++) {
+        p.chunk_queued(g);
+    }
+    size_t pi = 0;
+    for (const auto & c : chunks) {
+        size_t o = 0;
+        while (o < c.size()) {
+            const size_t want = pieces.empty() ? c.size() : std::max<size_t>(1, pieces[pi++ % pieces.size()]);
+            const size_t n = std::min(c.size() - o, want);
+            p.push_pcm(g, c.data() + o, n);
+            o += n;
+        }
+        append_bytes(t.pushed, c);
+        t.cum.push_back(t.pushed.size());
+        p.chunk_done(g, true);
+    }
+    {
+        Arm a("trim " + label, 30);
+        t.r = p.finish_hop(g, &t.hs);
+    }
+    t.v = view(rec.snapshot(), g);
+    return t;
+}
+
+// The hop against the reference: bytes sent, frames, lead_trim_ms, chunk_frames, the started/frames/done shape.
+bool trim_eval(const TrimHop & t, Json & j) {
+    const TrimRef ref = trim_ref(t.pushed);
+    std::vector<int> want_cf;
+    for (size_t c : t.cum) {
+        want_cf.push_back((int) (trim_ref_queued(ref, c) / kFrameBytes));
+    }
+    const int want_frames = (int) (ref.sent.size() / kFrameBytes);
+    const double want_trim_ms = 20.0 * (double) ref.trim_frames;
+    const bool shape = want_frames == 0 ? t.v.calls == 0
+                                        : (t.v.started == 1 && t.v.started_then_frame0 && t.v.done == 1 &&
+                                           t.v.done_is_last && t.v.calls == t.v.frames + 2);
+    const bool bytes_ok = t.v.bytes == ref.sent;
+    const bool ok = t.r == HopResult::Done && bytes_ok && t.v.frames == want_frames && t.hs.frames == want_frames &&
+                    t.hs.lead_trim_ms == want_trim_ms && t.hs.chunk_frames == want_cf && shape;
+    j = Json{{"ok", ok}, {"result", hop_name(t.r)}, {"pushed_bytes", t.pushed.size()}, {"onset_frame", ref.onset},
+             {"lead_trim_ms", r2(t.hs.lead_trim_ms)}, {"want_lead_trim_ms", want_trim_ms},
+             {"frames_sent", t.v.frames}, {"hop_stats_frames", t.hs.frames}, {"want_frames", want_frames},
+             {"bytes_equal_reference", bytes_ok}, {"chunk_frames", t.hs.chunk_frames},
+             {"want_chunk_frames", want_cf}, {"event_shape_ok", shape}};
+    return ok;
+}
+
+// A lead of k silent frames before audible PCM sends exactly min(k, 2) silent frames (the last ones of the lead),
+// then the audible PCM byte for byte, and lead_trim_ms = 20 max(0, k - 2).  Also digital silence, and the RMS
+// boundary: a frame of constant 99 is silent, constant 100 and alternating +-100 are audible (RMS = 100).
+void trim_lead_frames() {
+    Recorder rec;
+    auto pacer = rec.make();
+    uint64_t g = 0;
+    Json cases = Json::object();
+    bool all = true;
+    auto run_case = [&](const std::string & name, const std::vector<int16_t> & lead, const std::vector<int16_t> & speech,
+                        int k_silent) {
+        const TrimHop t = trim_play(rec, *pacer, ++g, {join_pcm({lead, speech})}, {}, name);
+        Json j;
+        bool ok = trim_eval(t, j);
+        // the explicit statement (independent of trim_ref)
+        const int kept = std::min(k_silent, kLeadKeepFrames);
+        const std::vector<int16_t> kept_lead(lead.end() - (std::ptrdiff_t) kept * 480, lead.end());
+        std::vector<uint8_t> want;
+        append_bytes(want, kept_lead);
+        append_bytes(want, speech);
+        want.resize((want.size() + kFrameBytes - 1) / kFrameBytes * kFrameBytes, 0);
+        const bool explicit_ok = t.v.bytes == want &&
+                                 t.hs.lead_trim_ms == 20.0 * (double) std::max(0, k_silent - kLeadKeepFrames) &&
+                                 first_frame_at_least(t.v.bytes, kTrimAudibleRms) == kept;
+        ok = ok && explicit_ok;
+        j["ok"] = ok;
+        j["k_silent_frames"] = k_silent;
+        j["explicit_min_k_2_silent_then_audible_identical"] = explicit_ok;
+        cases[name] = j;
+        all = all && ok;
+    };
+    for (int k : {0, 1, 2, 3, 7, 19}) {
+        run_case("noise_k" + std::to_string(k), quiet_pcm((size_t) k * 480, 120, 100u + (uint32_t) k),
+                 pattern_pcm(480 * 10 + 250, 200u + (uint32_t) k), k);
+    }
+    run_case("zeros_k5", const_pcm(5 * 480, 0, false), pattern_pcm(480 * 8 + 31, 211), 5);
+    // RMS boundary: 3 frames of constant 99 (RMS 99, silent), then a frame of constant 100 (RMS 100, audible)
+    run_case("rms_99_silent_then_100_audible", const_pcm(3 * 480, 99, false),
+             join_pcm({const_pcm(480, 100, false), pattern_pcm(480 * 4, 212)}), 3);
+    run_case("rms_alternating_pm100_audible", const_pcm(4 * 480, 99, true),
+             join_pcm({const_pcm(480, 100, true), pattern_pcm(480 * 4 + 7, 213)}), 4);
+    report({{"check", "trim_lead_frames"}, {"pass", all}, {"cases", cases}});
+}
+
+// The same streams with the lead split over pushes of odd sizes (and across two chunks): the bytes sent are
+// identical to the single-push hop and to the reference (the carry keeps the hop's frame grid).
+void trim_split_pushes() {
+    Recorder rec;
+    auto pacer = rec.make();
+    uint64_t g = 0;
+    Json cases = Json::object();
+    bool all = true;
+    struct Variant {
+        std::string name;
+        std::vector<std::vector<int16_t>> chunks;
+        std::vector<size_t> pieces;
+    };
+    const auto lead7 = quiet_pcm(7 * 480, 120, 301);
+    const auto lead7r = quiet_pcm(7 * 480 + 333, 120, 302);   // the onset frame mixes 333 silent + 147 audible samples
+    const auto zeros4r = const_pcm(4 * 480 + 100, 0, false);
+    const auto sp1 = pattern_pcm(480 * 10 + 250, 303), sp2 = pattern_pcm(480 * 12, 304), sp3 = pattern_pcm(480 * 6 + 9, 305);
+    const std::vector<int16_t> d_all = join_pcm({lead7, sp1});
+    const std::vector<Variant> vars = {
+        {"lead7_pieces_1_479_961_7_1201_3", {join_pcm({lead7, sp1})}, {1, 479, 961, 7, 1201, 3}},
+        {"lead7_plus_333_mixed_onset_pieces_479_1_961", {join_pcm({lead7r, sp2})}, {479, 1, 961}},
+        {"zeros4_plus_100_cache_hit_blocks_2400", {join_pcm({zeros4r, sp3})}, {2400}},
+        {"lead_split_across_two_chunks_inside_a_frame",
+         {std::vector<int16_t>(d_all.begin(), d_all.begin() + 3 * 480 + 240),
+          std::vector<int16_t>(d_all.begin() + 3 * 480 + 240, d_all.end())},
+         {961, 13}},
+    };
+    for (const Variant & var : vars) {
+        const TrimHop split = trim_play(rec, *pacer, ++g, var.chunks, var.pieces, var.name);
+        std::vector<int16_t> whole_pcm = join_pcm(var.chunks);
+        const TrimHop whole = trim_play(rec, *pacer, ++g, {whole_pcm}, {}, var.name + " whole");
+        Json j;
+        bool ok = trim_eval(split, j);
+        Json jw;
+        const bool whole_ok = trim_eval(whole, jw);
+        const bool same = !split.v.bytes.empty() && split.v.bytes == whole.v.bytes &&
+                          split.hs.lead_trim_ms == whole.hs.lead_trim_ms;
+        ok = ok && whole_ok && same;
+        j["ok"] = ok;
+        j["single_push_hop_ok"] = whole_ok;
+        j["identical_to_single_push"] = same;
+        j["pieces_samples"] = var.pieces;
+        cases[var.name] = j;
+        all = all && ok;
+    }
+    report({{"check", "trim_split_pushes"}, {"pass", all}, {"cases", cases}});
+}
+
+// Silence after the first audible frame is never dropped: 20 silent frames mid-hop (across a chunk boundary)
+// are all sent, and only the lead is trimmed.
+void trim_mid_hop_silence() {
+    Recorder rec;
+    auto pacer = rec.make();
+    const auto c1 = join_pcm({quiet_pcm(3 * 480, 120, 401), pattern_pcm(5 * 480, 402), const_pcm(10 * 480, 0, false)});
+    const auto c2 = join_pcm({const_pcm(10 * 480, 0, false), pattern_pcm(5 * 480 + 100, 403)});
+    const TrimHop t = trim_play(rec, *pacer, 1, {c1, c2}, {700}, "mid-hop silence");
+    Json j;
+    bool ok = trim_eval(t, j);
+    // explicit: the sent bytes are everything from frame 1 on; 20 silent frames after the onset reach the sink
+    std::vector<uint8_t> want(t.pushed.begin() + (std::ptrdiff_t) kFrameBytes, t.pushed.end());
+    want.resize((want.size() + kFrameBytes - 1) / kFrameBytes * kFrameBytes, 0);
+    int silent_after_onset = 0;
+    for (int i = kLeadKeepFrames; (size_t) (i + 1) * kFrameBytes <= t.v.bytes.size(); i++) {
+        silent_after_onset += frame_rms_bytes(t.v.bytes.data() + (size_t) i * kFrameBytes) < kTrimAudibleRms ? 1 : 0;
+    }
+    const bool explicit_ok = t.v.bytes == want && t.hs.lead_trim_ms == 20.0 && silent_after_onset >= 20 &&
+                             t.hs.chunk_frames == std::vector<int>{17, 32};
+    ok = ok && explicit_ok;
+    j["ok"] = ok;
+    j["explicit_sent_from_frame_1"] = explicit_ok;
+    j["silent_frames_sent_after_onset"] = silent_after_onset;
+    report({{"check", "trim_mid_hop_silence_untouched"}, {"pass", ok}, {"case", j}});
+}
+
+// A hop with no audible frame sends its <= 2 held frames, the padded tail and done (the Phase 3 shape).  The
+// release waits for the last chunk: with a chunk still pending at finish_hop, the trim goes on into it.
+void trim_all_silent() {
+    Recorder rec;
+    auto pacer = rec.make();
+    uint64_t g = 0;
+    Json cases = Json::object();
+    bool all = true;
+    struct C {
+        std::string name;
+        std::vector<std::vector<int16_t>> chunks;
+        int want_frames;
+        double want_trim_ms;
+    };
+    const std::vector<C> cs = {
+        {"noise_9_frames_plus_150_samples", {quiet_pcm(9 * 480 + 150, 120, 501)}, 3, 140.0},
+        {"noise_1_frame", {quiet_pcm(480, 120, 502)}, 1, 0.0},
+        {"zeros_6_frames", {const_pcm(6 * 480, 0, false)}, 2, 80.0},
+        {"zeros_200_samples", {const_pcm(200, 0, false)}, 1, 0.0},
+        {"two_chunks_4_and_5_frames_plus_77", {quiet_pcm(4 * 480, 100, 503), quiet_pcm(5 * 480 + 77, 100, 504)}, 3, 140.0},
+    };
+    for (const C & c : cs) {
+        const TrimHop t = trim_play(rec, *pacer, ++g, c.chunks, {333}, c.name);
+        Json j;
+        bool ok = trim_eval(t, j);
+        // explicit: the last min(nfull, 2) whole frames and the remainder, zero-padded
+        const size_t nfull = t.pushed.size() / kFrameBytes;
+        const size_t from = (nfull - std::min<size_t>(nfull, (size_t) kLeadKeepFrames)) * kFrameBytes;
+        std::vector<uint8_t> want(t.pushed.begin() + (std::ptrdiff_t) from, t.pushed.end());
+        want.resize((want.size() + kFrameBytes - 1) / kFrameBytes * kFrameBytes, 0);
+        const bool explicit_ok = t.v.bytes == want && t.v.frames == c.want_frames && t.hs.lead_trim_ms == c.want_trim_ms &&
+                                 t.v.started == 1 && t.v.done == 1;
+        ok = ok && explicit_ok;
+        j["ok"] = ok;
+        j["explicit_held_frames_remainder_tail_done"] = explicit_ok;
+        cases[c.name] = j;
+        all = all && ok;
+    }
+    // chunk 2 still pending when finish_hop is called: nothing goes out before chunk 2's onset, the trim covers
+    // both chunks' silence (5 + 3 frames -> 6 dropped)
+    {
+        const uint64_t hop = ++g;
+        TrimHop t;
+        const auto c1 = quiet_pcm(5 * 480, 120, 505);
+        const auto c2 = join_pcm({quiet_pcm(3 * 480, 120, 506), pattern_pcm(8 * 480, 507)});
+        rec.begin(*pacer, hop);
+        pacer->chunk_queued(hop);
+        pacer->chunk_queued(hop);
+        pacer->push_pcm(hop, c1.data(), c1.size());
+        append_bytes(t.pushed, c1);
+        t.cum.push_back(t.pushed.size());
+        pacer->chunk_done(hop, true);
+        std::thread fin([&] { t.r = pacer->finish_hop(hop, &t.hs); });
+        sleep_ms(150);
+        const bool nothing_early = rec.first_frame_t(hop) < 0;
+        const double t_push2 = now_ms();
+        pacer->push_pcm(hop, c2.data(), c2.size());
+        append_bytes(t.pushed, c2);
+        t.cum.push_back(t.pushed.size());
+        pacer->chunk_done(hop, true);
+        {
+            Arm a("trim pending chunk finish", 10);
+            fin.join();
+        }
+        t.v = view(rec.snapshot(), hop);
+        Json j;
+        bool ok = trim_eval(t, j);
+        const double first_t = t.v.t_frames.empty() ? -1 : t.v.t_frames[0];
+        const bool explicit_ok = nothing_early && first_t >= t_push2 && t.hs.lead_trim_ms == 120.0 &&
+                                 t.hs.chunk_frames == std::vector<int>{0, 10};
+        ok = ok && explicit_ok;
+        j["ok"] = ok;
+        j["nothing_sent_before_chunk2"] = nothing_early;
+        j["first_frame_after_chunk2_push_ms"] = r2(first_t - t_push2);
+        cases["finish_hop_with_a_pending_chunk"] = j;
+        all = all && ok;
+    }
+    report({{"check", "trim_all_silent_hop"}, {"pass", all}, {"cases", cases}});
+}
+
+// chunk_frames and FrameHole::frame count post-trim frames: 10 silent + 10 audible frames, then a second chunk
+// 400 ms late, gives chunk_frames {12, 22} and the hole at frame 12; a chunk that ends while the hop is still
+// trimming gets 0.
+void trim_frame_indices() {
+    {
+        Recorder rec;
+        auto pacer = rec.make();
+        const uint64_t g = 1;
+        const auto c1 = join_pcm({quiet_pcm(10 * 480, 120, 601), pattern_pcm(10 * 480, 602)});
+        const auto c2 = pattern_pcm(10 * 480, 603);
+        rec.begin(*pacer, g);
+        pacer->chunk_queued(g);
+        pacer->chunk_queued(g);
+        const bool played = push_and_play(rec, *pacer, g, c1, 12);
+        pacer->chunk_done(g, true);
+        const double want_start = frame_t(rec, g, 11) + 20.0;   // frame 12's deadline
+        sleep_ms(want_start + 400.0 - now_ms());
+        pacer->push_pcm(g, c2.data(), c2.size());
+        pacer->chunk_done(g, true);
+        TrimHop t;
+        append_bytes(t.pushed, c1);
+        t.cum.push_back(t.pushed.size());
+        append_bytes(t.pushed, c2);
+        t.cum.push_back(t.pushed.size());
+        {
+            Arm a("trim frame indices finish", 10);
+            t.r = pacer->finish_hop(g, &t.hs);
+        }
+        t.v = view(rec.snapshot(), g);
+        Json j;
+        bool ok = trim_eval(t, j);
+        const FrameHole * h = t.hs.holes.size() == 1 ? &t.hs.holes[0] : nullptr;
+        const bool explicit_ok = played && t.hs.chunk_frames == std::vector<int>{12, 22} && t.hs.lead_trim_ms == 160.0 &&
+                                 h && h->frame == 12 && std::fabs(h->ms - 400.0) <= kHoleTolMs &&
+                                 std::fabs(tp_ms(h->start) - want_start) <= kHoleTolMs && t.hs.frames == 22;
+        ok = ok && explicit_ok;
+        j["ok"] = ok;
+        j["explicit_chunk_frames_12_22_hole_at_frame_12"] = explicit_ok;
+        j["stats"] = stats_json(t.hs);
+        report({{"check", "trim_frame_indices_post_trim"}, {"pass", ok}, {"case", j}});
+    }
+    {
+        Recorder rec;
+        auto pacer = rec.make();
+        const auto c1 = quiet_pcm(6 * 480 + 150, 120, 604);   // ends while trimming: 2 frames + 300 B held
+        const auto c2 = pattern_pcm(10 * 480, 605);           // its first 330 samples complete the onset frame
+        const TrimHop t = trim_play(rec, *pacer, 1, {c1, c2}, {}, "chunk ends while trimming");
+        Json j;
+        bool ok = trim_eval(t, j);
+        const bool explicit_ok = t.hs.chunk_frames == std::vector<int>{0, 12} && t.hs.lead_trim_ms == 80.0;
+        ok = ok && explicit_ok;
+        j["ok"] = ok;
+        j["explicit_chunk_frames_0_12"] = explicit_ok;
+        report({{"check", "trim_chunk_ends_while_trimming"}, {"pass", ok}, {"case", j}});
+    }
+}
+
+// The worker side, on the synth seam: a pinned greeting with a silent lead is trimmed and still sends its first
+// frame <= 2 ms after submit; an LRU hit is trimmed when it starts a hop and untouched when it is a later chunk.
+// The seam returns fixed PCM per text (float = s16 / 32767, so float_to_s16 gives the s16 back; the expected
+// bytes are computed through float_to_s16 all the same).
+void trim_worker_paths() {
+    std::map<std::string, std::vector<float>> scripts;
+    auto to_float = [](const std::vector<int16_t> & pcm) {
+        std::vector<float> f(pcm.size());
+        for (size_t i = 0; i < pcm.size(); i++) {
+            f[i] = (float) pcm[i] / 32767.0f;
+        }
+        return f;
+    };
+    auto as_s16_bytes = [](const std::vector<float> & f) {
+        std::vector<int16_t> s(f.size());
+        float_to_s16(f.data(), f.size(), s.data());
+        std::vector<uint8_t> b;
+        append_bytes(b, s);
+        return b;
+    };
+    const std::string x_text = "前面有一段静音的句子。", y_text = "一开口就有声音的句子。";
+    scripts[kGreeting] = to_float(join_pcm({const_pcm(8 * 480, 0, false), quiet_pcm(7 * 480, 100, 701),
+                                            pattern_pcm(40 * 480 + 200, 702)}));   // 15 silent frames
+    scripts[x_text] = to_float(join_pcm({quiet_pcm(10 * 480, 120, 703), pattern_pcm(20 * 480 + 100, 704)}));
+    scripts[y_text] = to_float(pattern_pcm(15 * 480 + 130, 705));   // X then starts inside a frame
+    std::atomic<int> calls{0};
+    TtsWorker w(std::make_unique<Tts>(), "v0", false);
+    w.set_synth_for_test([&scripts, &calls](const std::string & text, const std::string &, const Tts::ChunkFn & on_chunk,
+                                            TtsStats * st, const std::atomic<bool> * stop) {
+        calls++;
+        auto it = scripts.find(text);
+        if (it == scripts.end()) {
+            return false;
+        }
+        const std::vector<float> & f = it->second;
+        // three emits of uneven size, as the codec ramp would hand them over
+        const size_t cut1 = std::min(f.size(), (size_t) 3840), cut2 = std::min(f.size(), (size_t) 3840 + 7680);
+        const size_t cuts[4] = {0, cut1, cut2, f.size()};
+        for (int i = 0; i < 3; i++) {
+            if (stop && stop->load()) {
+                if (st) {
+                    st->cancelled = true;
+                }
+                return true;
+            }
+            if (cuts[i + 1] > cuts[i]) {
+                on_chunk(f.data() + cuts[i], cuts[i + 1] - cuts[i]);
+            }
+        }
+        if (st) {
+            st->frames = (int) (f.size() / 1920);
+            st->samples = (int64_t) f.size();
+            st->eos = true;
+        }
+        return true;
+    });
+    const bool pinned = w.pin_greeting("v0");
+    w.start();
+    Recorder rec;
+    auto pacer = rec.make();
+    uint64_t g = 0;
+    // the pinned greeting
+    Json jg;
+    bool greet_ok;
+    {
+        const int c0 = calls.load();
+        const HopRun h1 = run_hop(w, rec, pacer, ++g, "v0", {kGreeting}, 10);
+        const HopRun h2 = run_hop(w, rec, pacer, ++g, "v0", {kGreeting}, 10);
+        const TrimRef ref = trim_ref(as_s16_bytes(scripts[kGreeting]));
+        const double first1 = h1.v.t_frames.empty() ? 1e9 : h1.v.t_frames[0] - h1.t_submit;
+        const double first2 = h2.v.t_frames.empty() ? 1e9 : h2.v.t_frames[0] - h2.t_submit;
+        greet_ok = pinned && h1.result == HopResult::Done && h2.result == HopResult::Done && calls.load() == c0 &&
+                   h2.after.pinned_hits == h1.before.pinned_hits + 2 && ref.trim_frames == 13 &&
+                   h1.hs.lead_trim_ms == 260.0 && h2.hs.lead_trim_ms == 260.0 && h1.v.bytes == ref.sent &&
+                   h2.v.bytes == ref.sent && first1 <= 2.0 && first2 <= 2.0;
+        jg = Json{{"ok", greet_ok}, {"pinned", pinned}, {"synth_calls_after_pin", calls.load() - c0},
+                  {"lead_trim_ms", {r2(h1.hs.lead_trim_ms), r2(h2.hs.lead_trim_ms)}}, {"want_lead_trim_ms", 260.0},
+                  {"bytes_equal_reference", {h1.v.bytes == ref.sent, h2.v.bytes == ref.sent}},
+                  {"first_frame_ms_after_submit", {r2(first1), r2(first2)}}, {"first_frame_bound_ms", 2.0}};
+    }
+    report({{"check", "trim_pinned_greeting"}, {"pass", greet_ok}, {"case", jg}});
+    // the LRU: X synthesized (hop a), X a hit starting a hop (hop b), then Y + X with X a hit as the later chunk
+    Json jl;
+    bool lru_ok;
+    {
+        const HopRun ha = run_hop(w, rec, pacer, ++g, "v0", {x_text}, 10);
+        const HopRun hb = run_hop(w, rec, pacer, ++g, "v0", {x_text}, 10);
+        const HopRun hc = run_hop(w, rec, pacer, ++g, "v0", {y_text, x_text}, 10);
+        const std::vector<uint8_t> xb = as_s16_bytes(scripts[x_text]), yb = as_s16_bytes(scripts[y_text]);
+        const TrimRef rx = trim_ref(xb);
+        std::vector<uint8_t> yx = yb;
+        yx.insert(yx.end(), xb.begin(), xb.end());
+        const TrimRef ryx = trim_ref(yx);
+        const bool a_ok = ha.result == HopResult::Done && ha.after.synth_ok == ha.before.synth_ok + 1 &&
+                          ha.hs.lead_trim_ms == 160.0 && ha.v.bytes == rx.sent;
+        const bool b_ok = hb.result == HopResult::Done && hb.after.lru_hits == hb.before.lru_hits + 1 &&
+                          hb.after.synth_ok == hb.before.synth_ok && hb.hs.lead_trim_ms == 160.0 && hb.v.bytes == rx.sent &&
+                          hb.v.bytes == ha.v.bytes;
+        std::vector<uint8_t> yx_padded = yx;
+        yx_padded.resize((yx.size() + kFrameBytes - 1) / kFrameBytes * kFrameBytes, 0);
+        const bool c_ok = hc.result == HopResult::Done && hc.after.lru_hits == hc.before.lru_hits + 1 &&
+                          hc.after.synth_ok == hc.before.synth_ok + 1 && hc.hs.lead_trim_ms == 0.0 &&
+                          ryx.trim_frames == 0 && hc.v.bytes == yx_padded &&
+                          hc.hs.chunk_frames == std::vector<int>{(int) (yb.size() / kFrameBytes), (int) (yx.size() / kFrameBytes)};
+        lru_ok = a_ok && b_ok && c_ok;
+        jl = Json{{"ok", lru_ok}, {"synthesized_starts_hop_trimmed", a_ok}, {"lru_hit_starts_hop_trimmed", b_ok},
+                  {"lru_hit_later_chunk_untouched", c_ok},
+                  {"lead_trim_ms", {r2(ha.hs.lead_trim_ms), r2(hb.hs.lead_trim_ms), r2(hc.hs.lead_trim_ms)}},
+                  {"later_chunk_hop_chunk_frames", hc.hs.chunk_frames}};
+    }
+    report({{"check", "trim_lru_hit"}, {"pass", lru_ok}, {"case", jl}});
+    w.stop();
+}
+
+// begin_hop and abort reset the trim: held bytes of an aborted or superseded hop never reach the next hop, and
+// every hop trims again.  Held bytes are not queued audio: silent pushes into a 20 ms queue never block.
+void trim_reset() {
+    Recorder rec;
+    auto pacer = rec.make();
+    Json cases = Json::object();
+    bool all = true;
+    auto add = [&](const std::string & name, Json j, bool ok) {
+        j["ok"] = ok;
+        cases[name] = j;
+        all = all && ok;
+    };
+    // (a) hop 1 holds 1 frame + 300 B, aborted; hop 2 sends only its own bytes
+    {
+        rec.begin(*pacer, 1);
+        pacer->chunk_queued(1);
+        const auto held = quiet_pcm(480 + 150, 120, 801);
+        pacer->push_pcm(1, held.data(), held.size());
+        rec.abort(*pacer, 1);
+        const TrimHop t = trim_play(rec, *pacer, 2, {pattern_pcm(5 * 480 + 100, 802)}, {}, "after abort");
+        Json j;
+        const bool ok = trim_eval(t, j) && t.hs.lead_trim_ms == 0.0;
+        add("abort_drops_held_bytes", j, ok);
+    }
+    // (b) hop 3 holds 2 frames + 154 B (1 frame trimmed), superseded by begin_hop(4) without an abort
+    {
+        rec.begin(*pacer, 3);
+        pacer->chunk_queued(3);
+        const auto held = quiet_pcm(3 * 480 + 77, 120, 803);
+        pacer->push_pcm(3, held.data(), held.size());
+        const TrimHop t = trim_play(rec, *pacer, 4, {pattern_pcm(6 * 480 + 3, 804)}, {}, "after supersede");
+        HopResult r3;
+        {
+            Arm a("trim reset finish(3)", 5);
+            r3 = pacer->finish_hop(3);
+        }
+        Json j;
+        const bool ok = trim_eval(t, j) && t.hs.lead_trim_ms == 0.0 && r3 == HopResult::Aborted &&
+                        view(rec.snapshot(), 3).calls == 0;
+        j["superseded_hop_result"] = hop_name(r3);
+        add("begin_hop_drops_held_bytes", j, ok);
+    }
+    // (c) hop 5 is audible from frame 0 (its trim ends at once); hop 6 trims again
+    {
+        const TrimHop t5 = trim_play(rec, *pacer, 5, {pattern_pcm(4 * 480, 805)}, {}, "audible hop");
+        const TrimHop t6 = trim_play(rec, *pacer, 6, {join_pcm({quiet_pcm(4 * 480, 120, 806), pattern_pcm(3 * 480, 807)})},
+                                     {}, "next hop trims again");
+        Json j5, j6;
+        const bool ok5 = trim_eval(t5, j5) && t5.hs.lead_trim_ms == 0.0;
+        const bool ok6 = trim_eval(t6, j6) && t6.hs.lead_trim_ms == 40.0;
+        add("each_hop_trims_again", Json{{"hop5", j5}, {"hop6", j6}}, ok5 && ok6);
+    }
+    // (d) queue_ms 20 (960 B): 10 silent pushes of 10 frames each, then the audible part, never block
+    {
+        Recorder qrec;
+        auto qp = qrec.make(20);
+        TrimHop t;
+        qrec.begin(*qp, 1);
+        qp->chunk_queued(1);
+        const double t0 = now_ms();
+        for (int i = 0; i < 10; i++) {
+            const auto q = quiet_pcm(10 * 480, 120, 810u + (uint32_t) i);
+            qp->push_pcm(1, q.data(), q.size());
+            append_bytes(t.pushed, q);
+        }
+        const auto sp = pattern_pcm(5 * 480, 820);
+        qp->push_pcm(1, sp.data(), sp.size());
+        append_bytes(t.pushed, sp);
+        const double push_ms = now_ms() - t0;
+        t.cum.push_back(t.pushed.size());
+        qp->chunk_done(1, true);
+        {
+            Arm a("trim queue bound finish", 10);
+            t.r = qp->finish_hop(1, &t.hs);
+        }
+        t.v = view(qrec.snapshot(), 1);
+        Json j;
+        const bool ok = trim_eval(t, j) && t.hs.lead_trim_ms == 1960.0 && push_ms < 50.0;
+        j["pushes_ms"] = r2(push_ms);
+        j["queue_ms"] = 20;
+        add("held_bytes_not_queued_audio", j, ok);
+    }
+    report({{"check", "trim_reset_and_queue_bound"}, {"pass", all}, {"cases", cases}});
+}
+
+// Property: random leads (digital silence or noise, with or without a remainder), random audible parts (or
+// none), 1-3 chunks, random push sizes.  300 hops read through abort(gen, &st) (lead_trim_ms, chunk_frames,
+// no playout), then 30 hops played out (bytes sent).  Every hop against the offline reference.
+void trim_property() {
+    std::mt19937 rng(20261221);
+    auto gen_hop = [&rng](int max_lead, int max_speech, uint32_t seed) {
+        const int lead_frames = (int) (rng() % (uint32_t) (max_lead + 1));
+        const size_t lead_rem = rng() % 3 == 0 ? 0 : rng() % 480;
+        const int amp = (int) (rng() % 3) * 60;   // 0 (digital silence), 60, 120
+        std::vector<int16_t> all = quiet_pcm((size_t) lead_frames * 480 + lead_rem, amp, seed);
+        if (rng() % 100 >= 15) {   // 85 %: an audible part, sometimes with a silent stretch inside
+            const size_t n1 = (1 + rng() % (uint32_t) max_speech) * 480 + rng() % 480;
+            const auto s1 = pattern_pcm(n1, seed + 1);
+            all.insert(all.end(), s1.begin(), s1.end());
+            if (rng() % 2) {
+                const auto mid = const_pcm((1 + rng() % 8) * 480, 0, false);
+                const auto s2 = pattern_pcm(1 + rng() % 2000, seed + 2);
+                all.insert(all.end(), mid.begin(), mid.end());
+                all.insert(all.end(), s2.begin(), s2.end());
+            }
+        }
+        // 1-3 chunks at random cut points
+        std::vector<std::vector<int16_t>> chunks;
+        const int n_chunks = 1 + (int) (rng() % 3);
+        std::vector<size_t> cuts = {0};
+        for (int i = 1; i < n_chunks; i++) {
+            cuts.push_back(all.empty() ? 0 : rng() % all.size());
+        }
+        cuts.push_back(all.size());
+        std::sort(cuts.begin(), cuts.end());
+        for (size_t i = 0; i + 1 < cuts.size(); i++) {
+            chunks.emplace_back(all.begin() + (std::ptrdiff_t) cuts[i], all.begin() + (std::ptrdiff_t) cuts[i + 1]);
+        }
+        std::vector<size_t> pieces;
+        for (int i = 0; i < 64; i++) {
+            pieces.push_back(1 + rng() % 1500);
+        }
+        return std::make_pair(chunks, pieces);
+    };
+    // (1) 300 hops, stats only
+    int bad = 0, hops = 0, onsets = 0, all_silent = 0;
+    Json first_bad = nullptr;
+    {
+        Recorder rec;
+        rec.keep_bytes = false;
+        auto pacer = rec.make();
+        for (uint64_t hop = 1; hop <= 300; hop++) {
+            const auto hp = gen_hop(40, 20, (uint32_t) (hop * 31));
+            const auto & chunks = hp.first;
+            const auto & pieces = hp.second;
+            rec.begin(*pacer, hop);
+            for (size_t i = 0; i < chunks.size(); i++) {
+                pacer->chunk_queued(hop);
+            }
+            std::vector<uint8_t> pushed;
+            std::vector<size_t> cum;
+            size_t pi = 0;
+            for (const auto & c : chunks) {
+                size_t o = 0;
+                while (o < c.size()) {
+                    const size_t n = std::min(c.size() - o, pieces[pi++ % pieces.size()]);
+                    pacer->push_pcm(hop, c.data() + o, n);
+                    o += n;
+                }
+                append_bytes(pushed, c);
+                cum.push_back(pushed.size());
+                pacer->chunk_done(hop, true);
+            }
+            HopStats st;
+            {
+                std::lock_guard<std::mutex> lk(rec.mu);
+                pacer->abort(hop, &st);
+            }
+            const TrimRef ref = trim_ref(pushed);
+            std::vector<int> want_cf;
+            for (size_t c : cum) {
+                want_cf.push_back((int) (trim_ref_queued(ref, c) / kFrameBytes));
+            }
+            hops++;
+            (ref.onset >= 0 ? onsets : all_silent)++;
+            if (st.lead_trim_ms != 20.0 * (double) ref.trim_frames || st.chunk_frames != want_cf) {
+                if (bad++ == 0) {
+                    first_bad = {{"hop", hop}, {"lead_trim_ms", st.lead_trim_ms}, {"want", 20.0 * (double) ref.trim_frames},
+                                 {"chunk_frames", st.chunk_frames}, {"want_chunk_frames", want_cf}};
+                }
+            }
+        }
+    }
+    report({{"check", "trim_property_stats"}, {"pass", bad == 0 && hops == 300 && onsets > 0 && all_silent > 0},
+            {"hops", hops}, {"with_onset", onsets}, {"all_silent", all_silent}, {"mismatches", bad},
+            {"first_mismatch", first_bad}});
+    // (2) 30 hops played out
+    int pbad = 0, phops = 0;
+    Json pfirst = nullptr;
+    {
+        Recorder rec;
+        auto pacer = rec.make();
+        for (uint64_t hop = 1; hop <= 30; hop++) {
+            const auto hp = gen_hop(15, 10, (uint32_t) (hop * 97 + 5));
+            const TrimHop t = trim_play(rec, *pacer, hop, hp.first, hp.second, "property playout");
+            Json j;
+            phops++;
+            if (!trim_eval(t, j)) {
+                if (pbad++ == 0) {
+                    pfirst = j;
+                }
+            }
+        }
+    }
+    report({{"check", "trim_property_playout"}, {"pass", pbad == 0 && phops == 30}, {"hops", phops},
+            {"mismatches", pbad}, {"first_mismatch", pfirst}});
+}
+
+void speech_trim() {
+    trim_lead_frames();
+    trim_split_pushes();
+    trim_mid_hop_silence();
+    trim_all_silent();
+    trim_frame_indices();
+    trim_worker_paths();
+    trim_reset();
+    trim_property();
+}
+
 int run_cache(const Args & a) {
     Gpu gpu;
     if (!gpu_setup(a, false, gpu)) {
@@ -1947,7 +3322,12 @@ int run_synth(const Args & a) {
         const HopView old_all = view(evs, old_hop);
         const HopView old_after = view(evs, old_hop, t_b);
         const HopView nv = view(evs, new_hop);
-        const bool new_ok = r_new == HopResult::Done && (uint64_t) nv.frames == (s.pcm_bytes - b2.pcm_bytes + kFrameBytes - 1) / kFrameBytes &&
+        // step 5b (rev. 5, D10), changed on purpose: the hop's leading silence is trimmed (lead_trim_ms, whole
+        // frames), so the frames sent cover the pushed bytes minus the trimmed ones
+        const uint64_t new_trimmed = (uint64_t) std::llround(hs_new.lead_trim_ms / 20.0) * kFrameBytes;
+        const uint64_t new_pushed = s.pcm_bytes - b2.pcm_bytes;
+        const bool new_ok = r_new == HopResult::Done && new_trimmed <= new_pushed &&
+                            (uint64_t) nv.frames == (new_pushed - new_trimmed + kFrameBytes - 1) / kFrameBytes &&
                             nv.started_then_frame0 && nv.done == 1 && nv.done_is_last;
         const bool pass = stopped && r_old == HopResult::Aborted && accepted(old_after) == 0 && old_after.calls <= 1 &&
                           old_all.done + old_all.done_rej == 0 && stop_ms < 100.0 && stale_skipped && new_ok &&
@@ -1957,7 +3337,7 @@ int run_synth(const Args & a) {
                 {"old_calls_after_begin", old_after.calls}, {"old_accepted_after_begin", accepted(old_after)},
                 {"old_done_calls", old_all.done + old_all.done_rej},
                 {"stale_gen_chunk_skipped", stale_skipped}, {"new_result", hop_name(r_new)}, {"new_frames", nv.frames},
-                {"new_first_frame_ms", r2(hs_new.first_frame_ms)}});
+                {"new_lead_trim_ms", r2(hs_new.lead_trim_ms)}, {"new_first_frame_ms", r2(hs_new.first_frame_ms)}});
     }
     // *cancel alone (no abort): the job stops at its next on_chunk, and the worker ends the hop
     {
@@ -2192,6 +3572,275 @@ int run_fail(const Args & a) {
     return 0;
 }
 
+// ---- step 5b: phrase_audio (GPU; phase4_interfaces.md §8.4a, A24; plan §8.5 rev. 5) ---------------------------
+//
+// G-Q3 rev. 5's second term measured through production code: the TtsWorker (talker + mmproj loaded, the registry
+// voices added and their greetings pinned as server.cpp load_tts does) and a real Pacer whose recording sink
+// stamps every frame's send time.  For each round i < --count and each text (round-robin), one fresh hop: begin,
+// submit the text as one chunk to the idle worker, finish_hop; one JSONL row per synthesis into --out.
+//
+// The audible frame is found on the SENT frames by the plan §6.1 rule: RMS >= max(100, 5 % of the hop's loudest
+// frame).  Since the trim dropped only frames with RMS < 100, the raw synthesis's leading silence by the same rule
+// is lead_trim_ms + 20 x first_audible_frame (the frame grid is the hop's own).
+//
+// The LRU (8 entries, speech.cpp) would replay a repeated text instead of synthesizing it; production phrases are
+// evicted between repeats (plan: continuation chunks are inserted in between).  So after each round, --fillers
+// distinct EOS chunks (kShortTexts) are synthesized on a throwaway hop: with 6 texts + 6 fillers per round, every
+// key is evicted before it repeats even if 3 of the 11 others hit the frame cap (a capped synthesis is not cached).
+// A row whose hop was served from the LRU anyway is flagged (synthesized false) and fails the run.
+//
+// Settings are the code defaults (as every mode of this tool); the step-5b report records that the deployment env
+// file sets no TTS key to another value.  The greeting pin check is the gateway's EOS rule with 3 attempts; its
+// Silero half needs the VAD, which this mode does not load (it only selects which greeting rendering is pinned).
+// Seeds: production's (Tts::synthesize's default), so the rows are not reproducible draw for draw.
+
+double nearest_rank_ms(std::vector<double> v, double p) {
+    if (v.empty()) {
+        return -1;
+    }
+    std::sort(v.begin(), v.end());
+    const size_t k = std::max<size_t>(1, (size_t) std::ceil(p * (double) v.size()));
+    return v[std::min(k, v.size()) - 1];
+}
+
+int run_phrase_audio(const Args & a) {
+    const Settings cfg;
+    TtsParams tp;
+    tp.talker_path = a.talker;
+    tp.mmproj_path = a.mmproj;
+    tp.max_frames = cfg.tts_max_new_tokens;     // server.cpp load_tts
+    tp.ramp = cfg.tts_codec_chunk_ramp;
+    const double t_load0 = now_ms();
+    auto tts = std::make_unique<Tts>();
+    if (!tts->load(tp)) {
+        report({{"check", "phrase_audio_setup"}, {"pass", false}, {"error", "Tts::load failed"}});
+        return 1;
+    }
+    const double load_ms = now_ms() - t_load0;
+    const VoiceRegistry reg = VoiceRegistry::load(cfg);
+    const std::string default_id = reg.default_id();
+    TtsWorker w(std::move(tts), default_id, false);
+    VoiceCodesOptions opt;
+    opt.mmproj_path = a.mmproj;
+    opt.write_cache = false;   // a tool run leaves the voice-codes cache as it is
+    std::set<std::string> added;
+    Json voices_j = Json::array();
+    for (const VoiceSpec & vs : reg.voices()) {
+        VoiceCodes vc = voice_codes_for(&w.tts(), vs, opt);
+        Json e = {{"id", vs.id}, {"codes", voice_codes_source_name(vc.source)}, {"ref_frames", vc.ref_frames}};
+        bool ok = vc.source != VoiceCodesSource::Failed;
+        std::string why;
+        if (ok && !voice_fits(vc.voice, tp, &why)) {
+            ok = false;
+            e["fits"] = why;
+        }
+        if (ok && !w.tts().add_voice(vc.voice)) {
+            ok = false;
+            e["add_voice"] = false;
+        }
+        if (ok) {
+            added.insert(vs.id);
+        }
+        e["added"] = ok;
+        voices_j.push_back(e);
+    }
+    std::vector<std::string> order;
+    if (added.count(default_id)) {
+        order.push_back(default_id);
+    }
+    for (const VoiceSpec & vs : reg.voices()) {
+        if (vs.id != default_id && added.count(vs.id)) {
+            order.push_back(vs.id);
+        }
+    }
+    Json pins_j = Json::array();
+    for (const std::string & id : order) {
+        TtsStats ts;
+        const double t1 = now_ms();
+        const bool ok = w.pin_greeting(id, &ts, pin_eos_rule, 3);
+        pins_j.push_back({{"id", id}, {"pinned", ok}, {"eos", ts.eos}, {"pin_ms", r2(now_ms() - t1)},
+                          {"first_chunk_ms", r2(ts.first_chunk_ms)}});
+    }
+    const std::string voice = a.voice.empty() ? default_id : a.voice;
+    const bool setup_ok = w.usable(default_id) && w.usable(voice);
+    report({{"check", "phrase_audio_setup"}, {"pass", setup_ok}, {"load_ms", r2(load_ms)}, {"default_voice", default_id},
+            {"voice", voice}, {"registry_file", reg.source_path().empty() ? std::string("auto") : reg.source_path()},
+            {"voices", voices_j}, {"pins", pins_j}, {"max_frames", tp.max_frames}, {"ramp", tp.ramp},
+            {"texts", a.texts}, {"count", a.count}, {"fillers", a.fillers}});
+    if (!setup_ok) {
+        return 1;
+    }
+    w.start();
+    FILE * out = fopen(a.out.c_str(), "w");
+    if (!out) {
+        report({{"check", "phrase_audio_run"}, {"pass", false}, {"error", "cannot write --out"}});
+        w.stop();
+        return 1;
+    }
+    if (!a.wav_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(a.wav_dir, ec);
+    }
+    const std::vector<std::string> fillers(kShortTexts.begin(),
+                                           kShortTexts.begin() + std::min<size_t>((size_t) a.fillers, kShortTexts.size()));
+    Recorder rec;
+    auto pacer = rec.make();
+    auto never = std::make_shared<const std::atomic<bool>>(false);
+    struct Acc {
+        std::vector<double> first, audible, lead_sent, trim;
+        int n = 0, synthesized = 0, capped = 0;
+    };
+    std::map<std::string, Acc> acc;
+    uint64_t g = 0;
+    int k = 0, not_done = 0, lru_rows = 0, shape_bad = 0, filler_hits = 0, filler_failed_or_stopped = 0;
+    auto ended = [](const TtsWorker::Stats & st) { return st.synth_ok + st.synth_failed + st.lru_hits + st.stopped; };
+    const double t_run0 = now_ms();
+    for (int i = 0; i < a.count; i++) {
+        for (size_t ti = 0; ti < a.texts.size(); ti++) {
+            const std::string & text = a.texts[ti];
+            const TtsWorker::Stats b = w.stats();
+            const uint64_t hop = ++g;
+            std::atomic<bool> hop_over{false};
+            std::atomic<double> t_synth_end{-1};
+            rec.begin(*pacer, hop);
+            const double t_submit = now_ms();
+            // the synthesis end (submit -> the worker's synth_ok), polled at 0.25 ms (TtsWorker::mu briefly)
+            std::thread poll([&] {
+                while (!hop_over.load()) {
+                    if (ended(w.stats()) > ended(b)) {
+                        t_synth_end = now_ms();
+                        return;
+                    }
+                    sleep_ms(0.25);
+                }
+            });
+            w.submit(pacer, hop, never, voice, text);
+            HopStats hs;
+            HopResult r;
+            {
+                Arm arm("phrase_audio hop " + std::to_string(k), 60);
+                r = pacer->finish_hop(hop, &hs);
+            }
+            hop_over = true;
+            poll.join();
+            const TtsWorker::Stats s2 = w.stats();
+            const std::vector<Ev> evs = rec.take();
+            const HopView v = view(evs, hop);
+            std::vector<double> rms((size_t) v.frames);
+            double loudest = 0;
+            for (int j = 0; j < v.frames; j++) {
+                rms[(size_t) j] = frame_rms_bytes(v.bytes.data() + (size_t) j * kFrameBytes);
+                loudest = std::max(loudest, rms[(size_t) j]);
+            }
+            const double thr = std::max(100.0, 0.05 * loudest);
+            int fa = -1, la = -1, ff = -1;
+            for (int j = 0; j < v.frames; j++) {
+                if (rms[(size_t) j] >= thr) {
+                    fa = fa < 0 ? j : fa;
+                    la = j;
+                }
+                if (ff < 0 && rms[(size_t) j] >= kTrimAudibleRms) {
+                    ff = j;
+                }
+            }
+            const bool synthesized = s2.synth_ok == b.synth_ok + 1 && s2.lru_hits == b.lru_hits;
+            const bool capped = !hs.capped.empty();
+            const bool eos = synthesized && r == HopResult::Done && !capped;   // speech.cpp: capped = complete && !eos
+            const uint64_t pcm_bytes = s2.pcm_bytes - b.pcm_bytes;
+            const bool shape_ok = hs.lead_trim_ms > 0 ? ff == kLeadKeepFrames : ff <= kLeadKeepFrames;
+            const int n_full = hs.chunk_frames.empty() ? -1 : hs.chunk_frames[0];
+            auto t_of = [&](int idx) { return idx >= 0 && idx < v.frames ? r2(v.t_frames[(size_t) idx] - t_submit) : -1.0; };
+            std::string wav;
+            if (!a.wav_dir.empty()) {
+                char name[96];
+                snprintf(name, sizeof name, "pa_k%04d_t%zu_i%03d.wav", k, ti, i);
+                wav = name;
+                write_wav_s16(a.wav_dir + "/" + wav, v.bytes);
+            }
+            Json row = {{"k", k}, {"text", text}, {"i", i}, {"voice", voice}, {"result", hop_name(r)},
+                        {"synthesized", synthesized}, {"lru_hit", s2.lru_hits > b.lru_hits},
+                        {"submit_to_first_frame_ms", t_of(0)},
+                        {"submit_to_first_audible_ms", t_of(fa)},
+                        {"lead_sent_ms", fa >= 0 && v.frames > 0 ? r2(v.t_frames[(size_t) fa] - v.t_frames[0]) : -1.0},
+                        {"lead_sent_frames", fa}, {"lead_trim_ms", r2(hs.lead_trim_ms)},
+                        {"raw_lead_ms", fa >= 0 ? r2(hs.lead_trim_ms + 20.0 * fa) : -1.0},
+                        {"frames", hs.frames}, {"sent_frames", v.frames}, {"capped", capped}, {"eos", eos},
+                        {"pcm_bytes", pcm_bytes}, {"bytes_mod_960", pcm_bytes % kFrameBytes},
+                        {"submit_to_first_pcm_ms", synthesized ? r2(s2.last_first_chunk_ms) : -1.0},
+                        {"submit_to_synth_end_ms", t_synth_end.load() >= 0 ? r2(t_synth_end.load() - t_submit) : -1.0},
+                        {"hop_first_frame_ms", r2(hs.first_frame_ms)},
+                        {"first_audible_frame", fa}, {"last_audible_frame", la}, {"first_floor_audible_frame", ff},
+                        {"loudest_rms", r2(loudest)}, {"threshold_rms", r2(thr)},
+                        {"p_full_frames", n_full}, {"t_last_full_frame_ms", t_of(n_full - 1)},
+                        {"t_last_audible_frame_ms", t_of(la)}, {"t_last_frame_ms", t_of(v.frames - 1)},
+                        {"trail_sent_ms", la >= 0 ? 20.0 * (v.frames - 1 - la) : -1.0},
+                        {"underruns", hs.underruns}, {"stall_max_ms", r2(hs.stall_max_ms)},
+                        {"holes", (int) hs.holes.size()}, {"chunk_frames", hs.chunk_frames},
+                        {"trim_shape_ok", shape_ok}, {"wav", wav}};
+            const std::string line = row.dump();
+            fprintf(out, "%s\n", line.c_str());
+            fflush(out);
+            not_done += r == HopResult::Done ? 0 : 1;
+            lru_rows += synthesized ? 0 : 1;
+            shape_bad += shape_ok ? 0 : 1;
+            Acc & ac = acc[text];
+            ac.n++;
+            ac.synthesized += synthesized ? 1 : 0;
+            ac.capped += capped ? 1 : 0;
+            if (synthesized && fa >= 0) {
+                ac.first.push_back(v.t_frames[0] - t_submit);
+                ac.audible.push_back(v.t_frames[(size_t) fa] - t_submit);
+                ac.lead_sent.push_back(v.t_frames[(size_t) fa] - v.t_frames[0]);
+                ac.trim.push_back(hs.lead_trim_ms);
+            }
+            k++;
+        }
+        // the round's fillers on a throwaway hop: synthesized (and cached), then the hop is aborted
+        if (!fillers.empty()) {
+            const TtsWorker::Stats b = w.stats();
+            const uint64_t fh = ++g;
+            rec.begin(*pacer, fh);
+            for (const std::string & f : fillers) {
+                w.submit(pacer, fh, never, voice, f);
+            }
+            {
+                Arm arm("phrase_audio fillers", 120);
+                wait_until([&] { return ended(w.stats()) - ended(b) >= fillers.size(); }, 110000);
+            }
+            rec.abort(*pacer, fh);
+            rec.take();
+            const TtsWorker::Stats s2 = w.stats();
+            filler_hits += (int) (s2.lru_hits - b.lru_hits);
+            filler_failed_or_stopped += (int) (fillers.size() - (s2.synth_ok - b.synth_ok) - (s2.lru_hits - b.lru_hits));
+        }
+    }
+    fclose(out);
+    const double run_s = (now_ms() - t_run0) / 1000.0;
+    for (const auto & kv : acc) {
+        const Acc & ac = kv.second;
+        report({{"check", "phrase_audio_text"}, {"pass", ac.synthesized == ac.n}, {"text", kv.first}, {"n", ac.n},
+                {"synthesized", ac.synthesized}, {"capped", ac.capped},
+                {"submit_to_first_frame_ms_p50", r2(nearest_rank_ms(ac.first, 0.5))},
+                {"submit_to_first_frame_ms_p90", r2(nearest_rank_ms(ac.first, 0.9))},
+                {"submit_to_first_audible_ms_p50", r2(nearest_rank_ms(ac.audible, 0.5))},
+                {"submit_to_first_audible_ms_p90", r2(nearest_rank_ms(ac.audible, 0.9))},
+                {"lead_sent_ms_p50", r2(nearest_rank_ms(ac.lead_sent, 0.5))},
+                {"lead_sent_ms_p90", r2(nearest_rank_ms(ac.lead_sent, 0.9))},
+                {"lead_trim_ms_p50", r2(nearest_rank_ms(ac.trim, 0.5))},
+                {"lead_trim_ms_p90", r2(nearest_rank_ms(ac.trim, 0.9))},
+                {"lead_trim_ms_max", r2(nearest_rank_ms(ac.trim, 1.0))}});
+    }
+    const int want_rows = a.count * (int) a.texts.size();
+    const bool pass = k == want_rows && not_done == 0 && lru_rows == 0 && shape_bad == 0;
+    report({{"check", "phrase_audio_run"}, {"pass", pass}, {"rows", k}, {"want_rows", want_rows},
+            {"hops_not_done", not_done}, {"rows_not_synthesized", lru_rows}, {"trim_shape_bad", shape_bad},
+            {"filler_lru_hits", filler_hits}, {"filler_failed_or_stopped", filler_failed_or_stopped}, {"run_s", r2(run_s)},
+            {"note", "the tool gates nothing on G-Q3: scripts/p4_phrase_tts_check.py --pacer-run does"}});
+    pacer->stop();
+    w.stop();
+    return 0;
+}
+
 void usage() {
     fprintf(stderr,
             "usage: echobridge-gateway-tool --speech-check MODE [options]\n"
@@ -2201,6 +3850,16 @@ void usage() {
             "  cache [--talker GGUF] [--mmproj GGUF] [--voice-json FILE]       GPU: pin, LRU hit, eviction\n"
             "  synth [--talker GGUF] [--mmproj GGUF] [--voice-json FILE] [--text S]... [--out WAV]\n"
             "        [--cancel-after-ms N] [--race N]                         GPU: hop, abort, newer hop, race\n"
+            "  holes | capped | chunk_frames | abort_stats | classify | regression\n"
+            "        phase 4 (CPU): HopStats frame holes / stall_max_ms, frame-cap ordinals through chunk_done,\n"
+            "        chunk boundaries (floor(bytes / 960)), abort(gen, &st), classify_dead_air table, greeting pin\n"
+            "  trim  phase 4 rev. 5 (CPU): the pacer's leading-silence trim (lead k frames, odd push sizes, mid-hop\n"
+            "        silence, all-silent hops, post-trim frame indices, pinned greeting, LRU hit, reset, property)\n"
+            "  phrase_audio --texts T1,T2,... [--text T]... --count N --out RUN.jsonl [--voice ID] [--fillers N]\n"
+            "        [--wav-dir DIR] [--talker GGUF] [--mmproj GGUF]   GPU: one JSONL row per synthesis through the\n"
+            "        production TtsWorker + Pacer (registry voices pinned as the gateway does); gates nothing on\n"
+            "        G-Q3 (scripts/p4_phrase_tts_check.py --pacer-run does); --fillers (default 6, <= 9) EOS chunks\n"
+            "        per round keep the 8-entry LRU from replaying a repeated text\n"
             "  --raw-dir DIR (any mode): per-frame times and per-iteration numbers as DIR/<check>.json\n"
             "  model paths default to Settings{} (TTS_TALKER_GGUF / TTS_MMPROJ_GGUF defaults); the voice file to\n"
             "  <tts_voice_dir>/<tts_voice_id>.voice.json.  One JSON line per check; exit 0 pass, 1 fail, 2 usage,\n"
@@ -2253,6 +3912,30 @@ bool parse(int argc, char ** argv, Args & a) {
                 a.cancel_after_ms = std::stoi(v);
             } else if (f == "--raw-dir") {
                 g_raw_dir = v;
+            } else if (f == "--texts") {
+                // ASCII ',' separates (the phrases carry the full-width '，' U+FF0C)
+                std::string cur;
+                for (const char * c = v;; c++) {
+                    if (*c == ',' || *c == 0) {
+                        if (!cur.empty()) {
+                            a.texts.push_back(cur);
+                        }
+                        cur.clear();
+                        if (*c == 0) {
+                            break;
+                        }
+                    } else {
+                        cur.push_back(*c);
+                    }
+                }
+            } else if (f == "--count") {
+                a.count = std::stoi(v);
+            } else if (f == "--fillers") {
+                a.fillers = std::stoi(v);
+            } else if (f == "--wav-dir") {
+                a.wav_dir = v;
+            } else if (f == "--voice") {
+                a.voice = v;
             } else {
                 return false;
             }
@@ -2260,7 +3943,13 @@ bool parse(int argc, char ** argv, Args & a) {
             return false;
         }
     }
-    return a.mode == "pacer" || a.mode == "fail" || a.mode == "cache" || a.mode == "synth";
+    if (a.mode == "phrase_audio") {
+        return !a.texts.empty() && !a.out.empty() && a.count > 0 && a.fillers >= 0 &&
+               a.fillers <= (int) kShortTexts.size();
+    }
+    return a.mode == "pacer" || a.mode == "fail" || a.mode == "cache" || a.mode == "synth" || a.mode == "holes" ||
+           a.mode == "capped" || a.mode == "chunk_frames" || a.mode == "abort_stats" || a.mode == "classify" ||
+           a.mode == "regression" || a.mode == "trim";
 }
 
 }  // namespace
@@ -2307,6 +3996,22 @@ int speech_main(int argc, char ** argv) {
         rc = run_fail(a);
     } else if (a.mode == "cache") {
         rc = run_cache(a);
+    } else if (a.mode == "holes") {
+        speech_holes();
+    } else if (a.mode == "capped") {
+        speech_capped();
+    } else if (a.mode == "chunk_frames") {
+        speech_chunk_frames();
+    } else if (a.mode == "abort_stats") {
+        speech_abort_stats();
+    } else if (a.mode == "classify") {
+        speech_classify();
+    } else if (a.mode == "regression") {
+        speech_regression();
+    } else if (a.mode == "trim") {
+        speech_trim();
+    } else if (a.mode == "phrase_audio") {
+        rc = run_phrase_audio(a);
     } else {
         rc = run_synth(a);
     }

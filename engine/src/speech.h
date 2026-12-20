@@ -17,6 +17,20 @@
 //              Session::mu, re-checks live(gen) under it, and sends).  Lock order: Session::mu ->
 //              Pacer::mu (abort() and live() under Session::mu are allowed); never Pacer::mu ->
 //              Session::mu.
+//
+// Phase 4 (phase4_interfaces.md §5.3, step 5): HopStats carries the frame holes (frames sent >= kDeadAirMs
+// after their scheduled time), stall_max_ms, the chunk boundaries (chunk_frames), the chunks cut by the TTS
+// frame cap (capped, through chunk_done) and the last frame's send time; abort(gen, &st) returns the hop's
+// stats as finish_hop does; classify_dead_air attributes hop 0's holes (pure).  No filler, no new pins, no
+// job ordinal (D4).
+//
+// Phase 4 rev. 5 (phase4_interfaces.md §5.3 "Rev. 5 additions", A23; plan §2.10a, D10): Pacer::push_pcm trims
+// each hop's leading silence.  Until the hop's first audible 20 ms frame (RMS >= kTrimAudibleRms), pushed PCM is
+// cut into frames on the hop's own frame grid; silent frames wait in a ring of kLeadKeepFrames and the frame the
+// ring pushes out is dropped (HopStats::lead_trim_ms += 20).  The audible frame queues the ring, itself and
+// everything after it unchanged, and trimming ends for the hop.  A hop is one response (voice hop 0, a tool-call
+// hop, a greeting), so this is "the first segment of every response".  The TtsWorker, the LRU and the pins keep
+// raw PCM: a cached chunk is trimmed again when it starts a hop.
 
 #include "tts.h"
 
@@ -30,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -44,6 +59,12 @@ inline constexpr const char * kGreeting = "你来啦，我在呢。";
 inline constexpr int kTtsSampleRate = 24000;
 inline constexpr size_t kFrameBytes = 960;  // 20 ms of s16 mono at 24 kHz (§4.9.4)
 
+inline constexpr double kDeadAirMs = 300.0;   // the server's frame-hole threshold (phase 4 plan §2.5)
+
+// The leading-silence trim (phase 4 rev. 5, D10; plan §2.10a).
+inline constexpr double kTrimAudibleRms = 100.0;  // a 20 ms frame is audible at RMS >= this (plan §6.1 floor)
+inline constexpr int kLeadKeepFrames = 2;         // silent frames kept before the first audible one (40 ms)
+
 class Pacer;
 
 // What one hop of the pacer ended with (finish_hop).
@@ -54,10 +75,32 @@ enum class HopResult {
     SendFailed,  // the sink returned false (stale generation or a failed WS write): the hop stopped
 };
 
+// A frame of the hop sent at least kDeadAirMs after its scheduled time (phase 4 plan §2.2, §6.2).
+struct FrameHole {
+    std::chrono::steady_clock::time_point start;  // the late frame's scheduled send time (the pacer deadline)
+    double ms = 0;                                // actual send time - scheduled time (>= kDeadAirMs)
+    int frame = 0;                                // 0-based index of the late frame in the hop (>= 1)
+};
+
 struct HopStats {
-    int frames = 0;            // frames sent, padded tail included
+    int frames = 0;            // frames sent, padded tail included (post-trim: the frames actually sent)
     int underruns = 0;         // times the deadline fell behind (deadline reset to now)
     double first_frame_ms = 0; // begin_hop -> frame 0 sent (0: none)
+    // Phase 4 (phase4_interfaces.md §5.3).  Lateness = send time - the pacer's own deadline for that frame;
+    // after an underrun the deadline restarts at the late frame's send time, so the next frame's lateness
+    // can be over-stated by up to one interval (20 ms).  The padded tail frame is never checked: its
+    // lateness is when the LLM stream ended, and it carries < 20 ms of the last chunk.
+    double stall_max_ms = 0;            // max over full frames 2.. of max(0, send - scheduled); 0 if none
+    std::vector<FrameHole> holes;       // full frames 2.. sent >= kDeadAirMs late, in order
+    std::vector<int> chunk_frames;      // one entry per chunk_done of the live gen, in call order:
+                                        // floor(bytes queued for the hop so far / kFrameBytes) = the index of
+                                        // the first frame that can carry the next chunk's bytes (the junction
+                                        // frame; push_pcm carries a remainder < 960 B over to the next chunk).
+                                        // Rev. 5: queued = post-trim, so a chunk that ends while the hop is
+                                        // still trimming gets the frames queued so far (0 when none)
+    std::vector<int> capped;            // ordinals (indices into chunk_frames) of chunks that ended at the frame cap
+    std::chrono::steady_clock::time_point last_frame_at{};  // send time of the last frame (epoch: none)
+    double lead_trim_ms = 0;            // rev. 5: leading silence dropped by the trim (20 ms per dropped frame)
 };
 
 // The session's send side.  Called on the pacer thread with Pacer::mu released.  Each call takes
@@ -90,8 +133,9 @@ public:
     void stop();
 
     // Turn thread.  Starts the hop of gen: the 20 ms clock starts here (deadline = now); frames of an
-    // older gen still queued are dropped, and the older gens count as aborted for the TTS worker (see
-    // TtsWorker::submit, stop rule).  Never blocks beyond Pacer::mu.
+    // older gen still queued are dropped (the trim's held frames too, and the new hop starts trimming), and
+    // the older gens count as aborted for the TTS worker (see TtsWorker::submit, stop rule).  Never blocks
+    // beyond Pacer::mu.
     void begin_hop(uint64_t gen);
     // TtsWorker::submit calls it (turn thread) before queueing a chunk job: finish_hop waits for it.
     void chunk_queued(uint64_t gen);
@@ -99,17 +143,28 @@ public:
     // queued chunk of gen ended and its PCM played out, then the pacer thread sends the zero-padded tail,
     // sleeps one interval and sends audio.done if started; returns Done.  Returns at once with Aborted
     // (abort/stop), TtsFailed (a chunk failed) or SendFailed.  Woken by abort().
+    // Rev. 5: a hop still trimming when its last chunk ended (every pushed frame silent) queues its held
+    // frames (<= kLeadKeepFrames) and the remainder before the padded tail (the all-silent-hop release).  The
+    // release waits for the last chunk, not for this call, so chunks still pending keep the trim.
     HopResult finish_hop(uint64_t gen, HopStats * stats = nullptr);
 
     // TTS worker thread.  Appends PCM of gen; the remainder below 960 B is carried to the next push and
     // padded only at hop end.  Blocks while the queue holds queue_ms of audio, on a cv that abort() and
     // stop() wake.  false: gen is aborted or stale (the worker sets the job's stop flag).
+    // Rev. 5 (D10): until the hop's first audible frame the PCM goes through the leading-silence trim (see the
+    // header comment): at most kLeadKeepFrames silent frames plus the remainder are held, not queued, so they
+    // do not count toward queue_ms.  If the hop ends with no audible frame, the held frames and the remainder
+    // are queued before the padded tail (finish_hop), so the hop still sends started, its frames and done.
+    // The return value, the blocking and the stop rules are unchanged.
     bool push_pcm(uint64_t gen, const int16_t * pcm, size_t n);
     // TTS worker thread: one queued chunk of gen ended; ok false = synthesis failed (or tts_fail).
-    void chunk_done(uint64_t gen, bool ok);
+    // capped: the job ended at the TTS frame cap without the codec EOS (run_job's frame-cap WARN condition).
+    // While gen is live, appends to HopStats::chunk_frames (and to capped when set) before the existing
+    // handling, for ok and !ok alike.  The entry counts queued (post-trim) bytes only.
+    void chunk_done(uint64_t gen, bool ok, bool capped = false);
 
     // Any thread, under Session::mu (cancel_active step 3, llm failure §4.8.11, TTS failure §4.8.12):
-    // drops everything queued for gen and ends its hop (no audio.done), wakes finish_hop and a blocked
+    // drops everything queued (and held by the trim) for gen and ends its hop (no audio.done), wakes finish_hop and a blocked
     // push_pcm, and stops gen's TTS work: the stop flag of gen's job running on the worker is set here
     // (it takes effect at the job's next frame poll, see TtsWorker::submit) and gen's queued jobs are
     // skipped.  After it returns the pacer starts no sink call for gen; the one call that may already be
@@ -117,7 +172,9 @@ public:
     // the Session::mu section that called abort.  A hop that ended SendFailed counts as aborted too.
     // Never blocks beyond Pacer::mu (the running-job registration is guarded by Pacer::mu; the stop flag
     // is an atomic).
-    void abort(uint64_t gen);
+    // out (phase 4): when non-null and gen is the pacer's current gen (live or ended), the hop's stats are
+    // copied into *out under Pacer::mu, as finish_hop does; a stale or never-begun gen leaves *out untouched.
+    void abort(uint64_t gen, HopStats * out = nullptr);
     // Any thread; takes Pacer::mu, so the PacerSink calls it under Session::mu (Session::mu -> Pacer::mu).
     // True while gen's hop is the current one and still playing: begun, not finished, not aborted (abort,
     // a newer begin_hop), not ended TtsFailed or SendFailed, stop() not called.  Once false for a gen it
@@ -132,6 +189,31 @@ private:
     friend class TtsWorker;   // the worker registers its running job in Impl (stop rule, speech.cpp)
     std::unique_ptr<Impl> impl_;
 };
+
+// Dead-air attribution of one hop-0 response, pure (phase4_interfaces.md §5.3, A6; plan §6.1 / §6.2 rules).
+enum class DeadAirClass { WaitOk, WaitRetried, Gateway, Fail, Runaway };
+inline constexpr int kDeadAirClasses = 5;
+const char * dead_air_class_name(DeadAirClass c);  // "wait_ok" "wait_retried" "gateway" "fail" "runaway"
+
+struct DeadAirInput {
+    const HopStats * st = nullptr;                                   // hop 0's stats
+    bool phrase_spoken = false;                                      // P's delta was sent (chunk 0 is P)
+    std::optional<std::chrono::steady_clock::time_point> t_release;  // first non-empty dedup release
+    bool clean_request = false;                                      // stream attempts == 1 && !stalled
+    std::optional<std::chrono::steady_clock::time_point> t_failed;   // failed/llm_error decided (Failed branch)
+};
+struct DeadAirCounts {
+    int n[kDeadAirClasses] = {};   // indexed by (int) DeadAirClass
+    int total() const;
+};
+// fail:    +1 if t_failed && st->frames >= 1 && ms(t_failed - (st->last_frame_at + 20 ms)) >= kDeadAirMs
+// runaway: +1 if phrase_spoken && ordinal 0 is in st->capped
+// each hole h:
+//   phrase_spoken && (st->chunk_frames.empty() || h.frame < st->chunk_frames[0])  -> Gateway (inside P's own
+//                                                   audio; while P's chunk has not ended every hole is inside P)
+//   otherwise (!t_release || h.start < *t_release) ? (clean_request ? WaitOk : WaitRetried) : Gateway
+// st == nullptr counts nothing.
+DeadAirCounts classify_dead_air(const DeadAirInput & in);
 
 // The process-wide TTS worker (§4.9.3): owns eb::Tts, the pinned greetings and the 8-entry
 // (voice, chunk) LRU (one structure as tts.py:394, 474-498), and serves chunk jobs in FIFO order.
@@ -179,7 +261,9 @@ public:
     // its PCM at once; else Tts::synthesize(chunk, voice, on_chunk, &st, &stop) with the job's own stop
     // flag and on_chunk = float -> s16 (float_to_s16) -> pacer->push_pcm(gen, ...); a complete, unstopped
     // synthesis enters the LRU; then pacer->chunk_done(gen, ok).  After a failure the remaining queued
-    // jobs of that gen are dropped with chunk_done(gen, false).
+    // jobs of that gen are dropped with chunk_done(gen, false).  A complete synthesis that ended at the frame
+    // cap without the codec EOS (the frame-cap WARN) passes capped = true to chunk_done; every other call
+    // site (cache hits, the pinned greeting, empty chunks, failures) passes false (phase 4).
     // Stop rule (one flag, because Tts::synthesize polls one const flag before every frame): the worker
     // passes synthesize a worker-owned per-job std::atomic<bool> `stop`, never `cancel` itself.  `stop` is
     // set by: Pacer::abort(gen) and Pacer::stop(); a begin_hop of a newer gen; the hop of gen ending

@@ -111,6 +111,136 @@ bool is_stop_command(const std::string & text);
 // removed once each; prefixes technicalterms/hotwords/terms/专有名词/热词 removed; ≤ 2 code points left.
 bool is_hotword_echo(const std::string & text, const std::vector<std::string> & hotwords);
 
+// ---- Phase 4: the pre-emptive phrase (plan §2.6-2.9) ------------------------------------------------
+// Contract: var/bench/phase9/phase4_interfaces.md §5.2 (step 2).  Selftest groups phrase_stop, phrase_step,
+// alnum_fold, preempt_phrase, continuation_note, phrase_dedup, phrase_dedup_fuzz
+// (var/gateway_selftest/preempt_cases.json, hand-written expectations).  All pure, any thread, no lock.
+
+// STRONG ∪ CLAUSE, the chunker's own sets (text.cpp kStrong / kClause): 。！？!?；;\n and ，,、：:～~… (16 code
+// points).  ASCII '.' is not in the set.
+bool is_phrase_stop(char32_t c);
+
+// The stop rule's pure core (A1).  pieces: byte pieces of the generated non-EOG tokens so far, in order.
+// eog: the token just sampled is end-of-generation (it is not in pieces).  text = utf8_stream_decode(pieces)
+// (asr_text.h: an unfinished last character is dropped, invalid bytes become U+FFFD).  First match wins:
+//   Punct    text has an is_phrase_stop code point: out = text up to and including the first one
+//   Eog      eog: out = text
+//   Cap      pieces.size() >= max_tokens: out = text
+//   Continue otherwise: out = ""
+enum class PhraseStep { Continue, Punct, Eog, Cap };
+const char * phrase_step_name(PhraseStep s);  // "continue" "punct" "eog" "cap"
+PhraseStep phrase_step(const std::vector<std::string> & pieces, bool eog, int max_tokens, std::string & out);
+
+// asr.py _normalize_echo, moved out of is_hotword_echo, which now calls it: casefold code point by code point
+// (casefold_append), then keep the str.isalnum code points (kAlnum).  The input is decoded as decode() does
+// (utf8_fix: an invalid byte run becomes U+FFFD, which is not alnum).
+std::u32string alnum_fold(const std::string & s);
+
+inline constexpr size_t kPhraseMaxChars = 12;                     // S2
+inline constexpr char32_t kInterjections[] = U"嗯啊哦噢呃唔嘿哈呀诶欸哎唉";  // S3 (13 code points + NUL)
+
+// The structural validator (plan §2.7, amended A2/A3).  raw = PreemptResult::text.  Returns P = core + "，",
+// or "" with *why = "S1" | "S2" | "S3".  why may be null; on accept *why = "".
+//   S0 (in order) -> core:
+//     1. remove every "<think>…</think>" span (leftmost, shortest), then every remaining "<think>" / "</think>"
+//        (repeated until none is left, so a tag joined by a removal goes too);
+//     2. remove every code point with !is_printable && !py_isspace (A3: the kNonPrintable table, a superset of
+//        Unicode Cc ∪ Cf; whitespace is left for step 3);
+//     3. clean_for_tts;
+//     4. strip the trailing run of is_phrase_stop ∪ py_isspace code points.
+//     Steps 3-4 are repeated on core + "，" while clean_for_tts would still change it.  This only acts where
+//     clean_for_tts is not idempotent: a URL that appears once a markdown or So code point between its letters
+//     is gone ("http*s://x"), or a trailing bare scheme that would swallow the appended "，" ("好https://").
+//     Every repeat removes a URL token, so it ends; on ordinary text it changes nothing.
+//   S1  alnum_fold(core) is empty.
+//   S2  cp_len(core) > kPhraseMaxChars.
+//   S3  (A2) |alnum_fold(core)| < 2, or every code point of alnum_fold(core) is in kInterjections.
+// Checked in the order S1, S2, S3; the first failing rule is the reason.  No word lists (D6).
+// Property (selftest): clean_for_tts(P) == P for every accepted P.
+std::string preempt_phrase(const std::string & raw, std::string * why);
+
+// Plan §2.8: "（你已经说出了「" + p + "」，请从这句话后面直接接着说，不要重复。）".  p is P with its trailing
+// "，".  Returns "" for p == "".
+std::string continuation_note(const std::string & p);
+
+// Plan §2.9.  A value type owned by run_hop (hop 0) and handed to tts_failure.  Not thread-safe; one thread.
+enum class DedupOutcome { None, Hit, ShortDrop, Miss, NoText, Failed };
+inline constexpr int kDedupOutcomes = 6;
+const char * dedup_outcome_name(DedupOutcome o);  // "none" "hit" "short_drop" "miss" "no_text" "failed"
+
+class PhraseDedup {
+public:
+    enum class State { Holding, Skipping, Passing };
+
+    // phrase = P (or "").  p = alnum_fold(phrase), n = |p|.  "" (or n == 0): Passing at once, outcome None.
+    explicit PhraseDedup(std::string phrase);
+
+    // One cloud Text delta in; the bytes to release now out (always a byte substring of the input, or of
+    // the held bytes plus the input; never re-encoded).
+    //   Passing:  returns delta.
+    //   Skipping: drops the leading code points that are in the skip set (is_dedup_skip); at the first code
+    //             point not in it: state = Passing, returns the rest; if every code point is in it, returns "".
+    //   Holding:  held += delta; h = alnum_fold(held).
+    //             some i < min(|h|, n) with h[i] != p[i]            -> Miss: state = Passing, returns held
+    //             |h| >= n -> let k = byte offset just after the code point of held whose fold brings the
+    //                         alnum count to exactly n; if that code point's fold jumps from < n to > n
+    //                         (a casefold expansion straddling n) -> Miss as above;
+    //                         else Hit: state = Skipping, returns push-in-Skipping(held[k:])
+    //             otherwise (h a proper prefix of p)                 -> returns "" (keep holding)
+    // A code point is located with utf8_fix's maximal-subpart rule: an invalid byte run is one unit, not alnum
+    // and not in the skip set.  A sequence cut by the end of held is not folded until more bytes arrive (it
+    // folds to nothing either way, as U+FFFD is not alnum).  Skipping does the same: a sequence cut by the end
+    // of a delta is kept back and put in front of the next delta, so a closing mark or a '，' whose bytes are
+    // split across two deltas is still skipped.  So the result does not depend on where the delta boundaries
+    // fall, even inside a UTF-8 sequence.  After finish() or fail() while Holding the stream is over: push()
+    // returns "" and changes nothing.
+    std::string push(const std::string & delta);
+
+    // End or ToolCalls (A4: void, never releases).  Holding with alnum_fold(held) non-empty -> ShortDrop;
+    // Holding with alnum_fold(held) empty (no text, or only separators, marks or symbols) -> NoText (rev. 4);
+    // held is dropped.  Skipping / Passing: no change, except that bytes Skipping kept back (an unfinished
+    // sequence at the very end of the stream) are dropped.  The first terminal call decides; later ones are
+    // no-ops.
+    void finish();
+    // Failed (A5): Holding -> outcome Failed, held dropped.  Skipping / Passing: no change (a decided Hit
+    // or Miss is kept); bytes Skipping kept back are dropped, as in finish().
+    void fail();
+
+    State state() const { return state_; }
+    DedupOutcome outcome() const { return outcome_; }
+    int n() const { return (int) p_.size(); }  // |alnum_fold(phrase)|
+    // Miss diagnostics (logged, never used for behaviour); -1 / false unless outcome() == Miss.
+    // miss_lcp: length of the common prefix of alnum_fold(held at the miss) and p (== n only for a straddle).
+    // miss_contains: p occurs within the first 2n code points of alnum_fold(everything pushed so far);
+    // the class keeps folding deltas after a miss until 2n code points were seen (or the stream ended).
+    int miss_lcp() const { return outcome_ == DedupOutcome::Miss ? miss_lcp_ : -1; }
+    bool miss_contains() const { return outcome_ == DedupOutcome::Miss && miss_contains_; }
+
+private:
+    std::string skip(const std::string & s);   // Skipping on skip_buf_ + s (may switch to Passing)
+    std::string miss(int lcp);                 // Holding -> Miss: returns the held bytes
+    void diag_feed(const std::string & bytes); // after a miss: fold until 2n code points were seen
+    void drop_held();
+
+    std::u32string p_;                         // alnum_fold(phrase)
+    State state_ = State::Passing;
+    DedupOutcome outcome_ = DedupOutcome::None;
+    std::string held_;                         // Holding: the held bytes
+    size_t folded_to_ = 0;                     // Holding: bytes of held_ already folded into h_
+    std::u32string h_;                         // Holding: alnum_fold(held_[0:folded_to_])
+    std::string skip_buf_;                     // Skipping: a sequence the end of the last delta cut off (<= 3 bytes)
+    int miss_lcp_ = -1;
+    bool miss_contains_ = false;
+    bool diag_ = false;                        // after a miss: fewer than 2n code points folded so far
+    std::string diag_buf_;                     // after a miss: bytes not folded yet (an unfinished sequence)
+    std::u32string diag_fold_;                 // after a miss: the first ≤ 2n folded code points
+};
+
+// The post-hit skip set (plan §2.9), defined in text.cpp next to kStrong / kClause / kMarkdown:
+// py_isspace ∪ STRONG ∪ CLAUSE ∪ kMarkdown (`*_#>[]) ∪ the closing marks 」』）》〉】〕〗〙〛”’)]}.
+// Opening quotes and brackets (「『（《〈【“‘( and ASCII " ') are NOT in it: they are kept.  '[' is in it via kMarkdown.
+bool is_dedup_skip(char32_t c);
+
 // asr.py parse_hotwords: a JSON array -> py_str(item) stripped, blanks dropped; a string -> split on
 // [|,，、;；\n]+, stripped, blanks dropped; any other type -> nullopt ("stop, no change").
 std::optional<std::vector<std::string>> parse_hotwords(const Json & raw);

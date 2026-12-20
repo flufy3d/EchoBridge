@@ -68,9 +68,12 @@ CPP_KEYS: list[tuple[str, str]] = [
     ("LLM_URL", "verbatim"), ("LLM_MODEL", "str_py_keeps_empty"), ("LLM_API_KEY", "str"),
     ("LLM_MAX_TOKENS", "int"), ("LLM_TEMPERATURE", "float"), ("LLM_FIRST_TOKEN_TIMEOUT_S", "float"),
     ("LLM_TOTAL_TIMEOUT_S", "float"), ("LLM_THINKING", "choice"), ("LLM_PREWARM", "bool"),
-    ("LLM_SPECULATIVE", "bool"), ("TOOL_TIMEOUT_S", "float"), ("LOG_LEVEL", "verbatim"),
+    ("TOOL_TIMEOUT_S", "float"), ("LOG_LEVEL", "verbatim"),
 ]
-CPP_ONLY = ["TTS_TALKER_GGUF", "TTS_MMPROJ_GGUF", "ASR_GGUF", "ASR_MMPROJ_GGUF", "VAD_GGUF", "FAULT_INJECT"]
+# Phase 4 (phase4_interfaces.md §5.4): LLM_SPECULATIVE left CPP_KEYS (C++ no longer reads it, D1; it is in the
+# ignored_keys case now); PREEMPT (bool, default true) and PREEMPT_GGUF (a GGUF path) are C++-only keys.
+CPP_ONLY = ["TTS_TALKER_GGUF", "TTS_MMPROJ_GGUF", "ASR_GGUF", "ASR_MMPROJ_GGUF", "VAD_GGUF", "PREEMPT_GGUF", "PREEMPT",
+            "FAULT_INJECT"]
 KIND = dict(CPP_KEYS)
 GGUF_DEFAULTS = {
     "TTS_TALKER_GGUF": "~/models/echobridge/qwen3tts-0.6b-talker-q8_0.gguf",
@@ -78,7 +81,9 @@ GGUF_DEFAULTS = {
     "ASR_GGUF": "~/models/echobridge/qwen3asr-0.6b-text-bf16.gguf",
     "ASR_MMPROJ_GGUF": "~/models/echobridge/qwen3asr-0.6b-mmproj-f16.gguf",
     "VAD_GGUF": "~/models/echobridge/silero-vad-6.2.3-f32.gguf",
+    "PREEMPT_GGUF": "~/models/echobridge/qwen3-0.6b-q4_k_m.gguf",
 }
+FAULT_INJECT_VALUES = ("", "tts_fail", "asr_empty", "asr_echo", "preempt_reject")  # config.cpp; "" = off
 INT_MIN, INT_MAX = -(2**31), 2**31 - 1
 
 
@@ -247,6 +252,9 @@ def cpp_only(env: dict[str, str], s: cfg.Settings, mode: str) -> tuple[dict[str,
     for k, d in GGUF_DEFAULTS.items():
         v = env.get(P + k, "")
         f[k.lower()] = os.path.expanduser(v.strip() if v.strip() else d)
+    # PREEMPT: config.py's own bool rule (_env_bool), default true; Env::boolean never raises
+    with case_env({k: v for k, v in env.items() if k == P + "PREEMPT"}):
+        f["preempt"] = cfg._env_bool(P + "PREEMPT", True)
     split = url_ref(s.llm_url)
     if split is None:
         return f, P + "LLM_URL"
@@ -255,7 +263,7 @@ def cpp_only(env: dict[str, str], s: cfg.Settings, mode: str) -> tuple[dict[str,
     assert msplit is not None
     f["llm_models_path"] = msplit["path"]
     fault = env.get(P + "FAULT_INJECT", "").strip().lower()
-    if fault not in ("", "tts_fail", "asr_empty", "asr_echo"):
+    if fault not in FAULT_INJECT_VALUES:
         return f, P + "FAULT_INJECT"
     f["fault_inject"] = fault
     if mode == "server" and not s.llm_api_key:
@@ -340,6 +348,7 @@ def config_cases() -> list[dict[str, Any]]:
     for i, v in enumerate(["1", "true", " TRUE ", "Yes", "On", "\u3000yes\u3000", "0", "false", "no", "off", "2", "y", ""]):
         add(f"full_duplex_{i:02d}", {P + "FULL_DUPLEX": v})
         add(f"llm_prewarm_{i:02d}", {P + "LLM_PREWARM": v})
+        add(f"preempt_{i:02d}", {P + "PREEMPT": v})  # Phase 4: C++ only, the same bool rule, default true
     # DEV / TOKEN (config.py:273-280)
     add("dev_off_token_set", {P + "DEV": "0", P + "TOKEN": "tok-1"})
     add("dev_off_token_empty", {P + "DEV": "no", P + "TOKEN": ""})
@@ -383,17 +392,24 @@ def config_cases() -> list[dict[str, Any]]:
                            "https://h/v1/\u4e2d\u6587/../chat/completions?q=\u00e9\"", "https://h/./a`b/chat/completions#x"]):
         add(f"llm_url_{i}", {P + "LLM_URL": v})
     # FAULT_INJECT (Q3, §3.4)
-    for i, v in enumerate(["tts_fail", " ASR_EMPTY ", "asr_echo", "bogus", "", "tts-fail"]):
+    # (Phase 4 test #21 adds preempt_reject, fault_inject_6)
+    for i, v in enumerate(["tts_fail", " ASR_EMPTY ", "asr_echo", "bogus", "", "tts-fail", "preempt_reject"]):
         add(f"fault_inject_{i}", {P + "FAULT_INJECT": v})
     # GGUF paths: stripped, blank = default, "~" expanded (HOME set by the case)
     add("gguf_paths", {P + "TTS_TALKER_GGUF": "~/m/talker.gguf", P + "ASR_GGUF": "  /abs/asr.gguf  ",
                        P + "VAD_GGUF": "", P + "TTS_MMPROJ_GGUF": "~", P + "ASR_MMPROJ_GGUF": "~/"},
         home="/tmp/eb-selftest-home/")
+    # Phase 4: PREEMPT_GGUF follows the same path rule; PREEMPT=0 leaves the path as configured
+    add("preempt_gguf_tilde", {P + "PREEMPT_GGUF": "  ~/m/qwen3.gguf \t"}, home="/tmp/eb-selftest-home/")
+    add("preempt_gguf_abs", {P + "PREEMPT_GGUF": "/abs/qwen3-0.6b.gguf"})
+    add("preempt_gguf_blank", {P + "PREEMPT_GGUF": " \u3000 "}, home="/tmp/eb-selftest-home/")
+    add("preempt_off_gguf_set", {P + "PREEMPT": "0", P + "PREEMPT_GGUF": "/nonexistent/qwen3.gguf"})
     # keys C++ ignores (§4.1.3), with values config.py would crash on or act on
     add("ignored_keys", {P + "VAD_THRESHOLD": "abc", P + "ASR_TIMEOUT_S": "x",
                          P + "ASR_URL": "garbage", P + "VAD_BACKEND": "energy", P + "DEVICE_ID": "",
                          P + "TTS_KEEPALIVE_S": "", P + "LLM_KEEPALIVE_S": "y", P + "SILERO_MODEL": "/x.onnx",
-                         P + "ENABLE_PROBE": "0", P + "VAD_DUMP_DIR": "/tmp", P + "BB_TAG": "t", P + "ASR_MODEL": "m"})
+                         P + "ENABLE_PROBE": "0", P + "VAD_DUMP_DIR": "/tmp", P + "BB_TAG": "t", P + "ASR_MODEL": "m",
+                         P + "LLM_SPECULATIVE": "0"})  # Phase 4 (D1): no longer read by C++
     # error order: config.py's argument order, then LLM_URL, FAULT_INJECT, the server's key
     add("order_port_before_vad", {P + "PORT": "x", P + "VAD_ENDPOINT_MS": "y"})
     add("order_float_before_choice", {P + "SILERO_THRESHOLD": "abc", P + "LLM_THINKING": "x"})

@@ -14,18 +14,20 @@
 //                next begin_turn() or by shutdown
 //   pacer      = Pacer's thread (speech.h)
 //   LlmStream  = one per request (llm.h), never joined on the cancel/begin path
-//   ASR worker = AsrStream's (asr_stream.h); runs Session::on_early_result
+//   ASR worker = AsrStream's (asr_stream.h); runs no Session callback (Phase 4: the early callback is gone)
 //   loader / signal / main = server.cpp
 //
 // Lock order (§2.3), never the reverse:
 //   DeviceSlot::slot_mu -> Session::mu -> { Pacer::mu, LlmStream::mu, AsrStream::mu_, TtsWorker::mu }
 //   -> leaf locks { DeviceSlot::holder_mu, Session::streams_mu (= LlmStreams' mutex) }.
+// Preempt::generate is never called under Session::mu; Preempt::mu is an engine compute lock outside this
+// order (preempt.h).
 // A leaf lock is never held while taking another lock or while blocking.  Blocking calls never hold
-// Session::mu (AsrStream::final, LlmStream::next, Pacer::finish_hop, the tool wait's cv wait releases it,
-// joins of threads that may still run), except the two bounded "session is ending" cases: a WS send to a
-// peer that stopped reading (≤ 5 s write timeout) and ws.close() under the close rule (≤ 5 s).  The reap
-// inside LlmStreams::start_* joins only done() streams, which returns at once (llm.h), so a start_* is
-// allowed under Session::mu (the VAD-started warm) and on the ASR worker (the early callback).
+// Session::mu (AsrStream::final, Preempt::generate, LlmStream::next, Pacer::finish_hop, the tool wait's cv
+// wait releases it, joins of threads that may still run), except the two bounded "session is ending" cases:
+// a WS send to a peer that stopped reading (≤ 5 s write timeout) and ws.close() under the close rule (≤ 5 s).
+// The reap inside LlmStreams::start_* joins only done() streams, which returns at once (llm.h), so a start_*
+// is allowed under Session::mu (the VAD-started warm and the hop chats).
 //
 // Stale callers of the shared engines (§2.4).  Only the slot holder calls AsrStream / TtsWorker::submit.
 // Every AsrStream call made under Session::mu (begin, audio, early, resume, cancel) is preceded by an
@@ -41,6 +43,7 @@
 #include "asr_stream.h"
 #include "config.h"
 #include "llm.h"
+#include "preempt.h"
 #include "speech.h"
 #include "text.h"
 #include "vad.h"
@@ -102,13 +105,32 @@ struct GpuStatus {
 // Everything /readyz serves.  The loader builds a new value and publishes it (GatewayContext::
 // publish_status); HTTP handlers read a snapshot.  No lock, no CUDA call per request.
 struct ReadyStatus {
-    WorkerStatus asr, tts, vad;
+    WorkerStatus asr, tts, vad, preempt;
+    bool preempt_enabled = false;            // Settings::preempt: false = no workers.preempt, not in all_loaded
     std::vector<std::string> voices;         // workers.tts.voices: usable ids, default first
     std::vector<std::string> voices_failed;  // workers.tts.voices_failed (§4.11.3)
     GpuStatus gpu;
     bool all_loaded() const {
-        return asr.state == LoadState::Loaded && tts.state == LoadState::Loaded && vad.state == LoadState::Loaded;
+        return asr.state == LoadState::Loaded && tts.state == LoadState::Loaded && vad.state == LoadState::Loaded &&
+               (!preempt_enabled || preempt.state == LoadState::Loaded);
     }
+};
+
+// ---- Phase 4 statistics (phase 4 plan §6.2; phase4_interfaces.md §5.5) --------------------------------
+
+// PhraseOutcome, kPhraseOutcomes, phrase_outcome_name() and phrase_outcome() are in preempt.h (A22).
+
+// Process-wide since start; one atomic per label value, enum-indexed.  Writers: turn threads (record_preempt,
+// start_hop_chat).  Reader: the /metrics handler.  No lock.  Memory order (A7): the writer increments dedup
+// and dead_air (relaxed) and then phrases[o] with memory_order_release, last; llm_streams is incremented
+// earlier on the same thread (relaxed).  The reader loads the six phrases with memory_order_acquire first,
+// then everything else relaxed.  So a scrape that sees a turn's phrases increment also sees its dedup,
+// dead_air and llm_streams increments.
+struct GatewayCounters {
+    std::atomic<uint64_t> phrases[kPhraseOutcomes]{};    // by PhraseOutcome
+    std::atomic<uint64_t> dedup[kDedupOutcomes]{};       // by DedupOutcome; [None] is never incremented or exported
+    std::atomic<uint64_t> dead_air[kDeadAirClasses]{};   // by DeadAirClass
+    std::atomic<uint64_t> llm_streams{0};                // cloud chat streams started (every hop, both settings)
 };
 
 // ---- device slot (§2.4, §4.3.6; manager.py) --------------------------------------------------------
@@ -130,8 +152,8 @@ public:
     // §4.12 step 1 (signal thread): under slot_mu, active->close(reason, code), e.g. ("shutdown", 1012).
     void close_active(const std::string & reason, int code);
 
-    // holder_mu only (leaf; never blocks): the early callback, /healthz `active`, the session's
-    // "do I still hold the slot" check before any engine call.
+    // holder_mu only (leaf; never blocks): /healthz `active`, the session's "do I still hold the slot"
+    // check before any engine call.
     std::shared_ptr<Session> holder() const;
     bool is_holder(const Session * s) const;
 
@@ -151,9 +173,10 @@ private:
 // Teardown (§4.12 step 3): server.cpp stops the engines explicitly after every handler returned and the
 // loader thread was joined: tts->stop(), then asr_stream.reset() (joins the ASR worker), then the
 // engines.  The member order makes the implicit destruction safe as well: members die in reverse order,
-// so tts and asr_stream (whose worker runs Session::on_early_result, which reads `slot` and `settings`)
-// go before asr (borrowed by asr_stream), then slot (a Session still in it would reach silero through
-// its Vad), then silero, voices and settings.  Keep slot declared before the engines.
+// so preempt, tts and asr_stream go before asr (borrowed by asr_stream), then slot (a Session still in it
+// would reach silero through its Vad), then silero, counters, voices and settings.  Keep slot declared
+// before the engines.  preempt is reset after tts (server.cpp); declared last, so it is also destroyed
+// first in an implicit destruction; nothing calls it after the handlers returned.
 struct GatewayContext {
     explicit GatewayContext(Settings s) : settings(std::move(s)), started_at(std::chrono::steady_clock::now()) {}
     GatewayContext(const GatewayContext &) = delete;
@@ -161,11 +184,13 @@ struct GatewayContext {
 
     const Settings settings;
     VoiceRegistry voices;                       // main(), before listen(); immutable afterwards
+    GatewayCounters counters;                   // Phase 4: /metrics counters (no lock); outlive every writer
     SileroNet silero;                           // loader
     DeviceSlot slot;                            // before the engines: see Teardown above
     std::unique_ptr<Asr> asr;                   // loader; used only by asr_stream's worker afterwards
-    std::unique_ptr<AsrStream> asr_stream;      // loader; early callback = Session::on_early_result
+    std::unique_ptr<AsrStream> asr_stream;      // loader (no early callback any more)
     std::unique_ptr<TtsWorker> tts;             // loader; started after the pins
+    std::unique_ptr<Preempt> preempt;           // loader; null when PREEMPT=0; turn threads call generate()
     std::atomic<bool> ready{false};
     std::atomic<bool> shutting_down{false};
     const std::chrono::steady_clock::time_point started_at;
@@ -186,12 +211,11 @@ public:
 
     // WS handler thread, after the 101, before DeviceSlot::acquire.  Builds the per-session Vad, Pacer
     // (with the sink that sends output_audio.* through the envelope) and the LlmClient (llm_: built here,
-    // never reassigned or reset, released by ~Session; the early callback reads it with leaf locks only,
-    // so it must not change while the Session lives); "sess_" + 12 hex id.  Sends nothing.  gw.ready
+    // never reassigned or reset, released by ~Session); "sess_" + 12 hex id.  Sends nothing.  gw.ready
     // must be true.
     static std::shared_ptr<Session> create(GatewayContext & gw, httplib::ws::WebSocket & ws, std::string device_id);
-    // Runs where the last reference drops: the handler thread after run() returned, or (rarely) the ASR
-    // worker, when the early callback's transient holder copy is the last one.  Never blocks: run() has
+    // Runs where the last reference drops: the handler thread after run() returned, or (rarely) an HTTP
+    // handler thread whose transient /healthz holder() copy is the last one.  Never blocks: run() has
     // joined every thread of the session.  Releases the LlmClient (its destructor closes the idle socket).
     ~Session();
     Session(const Session &) = delete;
@@ -213,11 +237,12 @@ public:
     // - Shutdown (§4.4.6, amended), all before run() returns, so no ws.close() can run after the handler
     //   destroys the WebSocket:
     //   1. Under Session::mu: if close() has not run, its cleanup without events and without ws.close():
-    //      abort the speculative stream, clear early_id, AsrStream::cancel() (slot holder only);
-    //      cancel_active(send_canceled = false, reset_vad = true), i.e. gen_++, ctx->cancel = true,
-    //      pacer_->abort(gen), abort the response's LlmStream, tool_cv_.notify_all(); streams_.close()
-    //      (refuses new starts, aborts every stream, no post-abort warm); VAD reset.  Then mark closed.
-    //      (Py _shutdown: _discard_speculative_asr, warms cancelled, vad.reset, _cancel_active.)
+    //      clear early_id, AsrStream::cancel() (slot holder only);
+    //      cancel_active(send_canceled = false, reset_vad = true), i.e. gen_++, ctx->cancel = true (a turn
+    //      thread inside Preempt::generate returns at its next llama call), pacer_->abort(gen), abort the
+    //      response's LlmStream, tool_cv_.notify_all(); streams_.close() (refuses new starts, aborts every
+    //      stream, no post-abort warm); VAD reset.  Then mark closed.
+    //      (Py _shutdown: the ASR early pass discarded, warms cancelled, vad.reset, _cancel_active.)
     //   2. Join the turn thread, then pacer_->stop().  Quick: every place the turn thread blocks was
     //      woken in step 1, and a start_chat after step 1 returns nullptr (the turn then ends quietly).
     //   3. gw_.slot.release(this).
@@ -231,7 +256,7 @@ public:
     // supersede and shutdown).  Idempotent: a no-op once its cleanup ran (here or in run()'s shutdown
     // step 1); a session marked closed only by a failed send or close_transport still runs the cleanup
     // (no session.closed, no ws.close() after a failed send).  Runs entirely under Session::mu,
-    // ws.close() included (close rule, §2.3): abort the speculative LLM, clear early_id and
+    // ws.close() included (close rule, §2.3): clear early_id and
     // AsrStream::cancel() (slot holder only; retires the segment token); cancel the active response
     // without response.canceled (cancel_active: gen_++, ctx->cancel, pacer_->abort(gen), the response's
     // LlmStream aborted, tool_cv_ notified); streams_.close() (refuses new starts and aborts every other
@@ -246,38 +271,55 @@ public:
     bool created() const { return created_flag_.load(); }
     bool closed() const { return closed_flag_.load(); }
 
-    // The AsrStream early callback (§2.3, §4.7.3), installed once by the loader:
-    //   gw.asr_stream->set_early_callback([&gw](uint64_t id, const AsrResult & r) { Session::on_early_result(gw, id, r); });
-    // ASR worker thread, with the pass still marked running.  Leaf locks only: copies the slot holder
-    // (DeviceSlot::holder, holder_mu) -> none: drop; else holder->streams_.start_chat(holder->llm_, BodyFn,
-    // holder) (streams_mu; llm_ is immutable, so reading it needs no lock; after the holder's
-    // streams_.close() start_chat returns nullptr and nothing starts) with a copy of (job_id, result).
-    // The BodyFn runs on the new stream thread: takes Session::mu, applies FAULT_INJECT asr_empty/asr_echo
-    // to the text, validates (job_id == early_id, session open, no response active, no speculative stream
-    // yet, LLM_SPECULATIVE on, py_strip(text) non-empty, has_speakable, !is_hotword_echo,
-    // !is_stop_command), records itself as the speculative stream with its text, builds [system] +
-    // history + {user: text} and returns the body.  The job_id == early_id check is REQUIRED, not an
-    // optimisation: AsrStream decides to call under its mu_ but calls after releasing it, so the call can
-    // come after a resume(), cancel(), begin() or a same-PCM final() takeover, and it goes to the current
-    // holder, which need not be the session that called early() (asr_stream.h EarlyFn; job ids are unique
-    // per stream, so a foreign or stale id never matches; early_id_ is cleared on resume, final, cancel
-    // and close).  Never blocks.  Catches every exception itself (start_chat may throw std::system_error)
-    // and logs it with EB_LOGE; AsrStream's raw stderr line is only a backstop.
-    static void on_early_result(GatewayContext & gw, uint64_t job_id, const AsrResult & result);
-
 private:
     // One response (§2.3): response_id = "resp_<gen>".  Shared with the turn thread and TTS jobs (the
     // aliasing cancel pointer keeps it alive inside queued jobs).
     struct ResponseCtx {
         uint64_t gen = 0;
         std::string response_id;
-        std::atomic<bool> cancel{false};   // the tool wait, and TtsWorker::submit's `cancel` (its jobs are
+        std::atomic<bool> cancel{false};   // the tool wait, Preempt::generate's cancel (polled between llama
+                                           // calls), and TtsWorker::submit's `cancel` (its jobs are
                                            // skipped; the per-frame stop comes with pacer_->abort(gen),
                                            // which every setter of this flag also calls; speech.h stop rule)
         bool terminated = false;           // Session::mu: at most one terminal event (bug 36)
         bool greeting = false;
-        std::shared_ptr<LlmStream> llm;    // Session::mu: the stream this response consumes now (adopted or
-                                           // hop chat), aborted by cancel_active; null for a greeting
+        std::shared_ptr<LlmStream> llm;    // Session::mu: the stream this response consumes now (the hop
+                                           // chat), aborted by cancel_active; null for a greeting
+        std::chrono::steady_clock::time_point t_completed{};  // hop 0 of a voice turn: right after
+                                           // transcription.completed was sent (on_vad_final); epoch otherwise
+                                           // (A15).  Set before the turn thread starts, read only by it.
+    };
+
+    // How a voice turn's hop 0 ended, for the `preempt` line (phase4_interfaces.md §5.5, §9.1).
+    enum class PreemptEnd { Completed, ToolCalls, Empty, Failed, TtsFailed, Canceled, Error };
+    static const char * preempt_end_name(PreemptEnd e);
+                     // "completed" "tool_calls" "empty" "failed" "tts_failed" "canceled" "error"
+
+    // One voice turn's Phase 4 record: filled by turn_main / run_hop / tts_failure on the turn thread,
+    // consumed once by record_preempt.  Lives on the turn thread's stack; never shared with another thread
+    // (F44).  run_hop and tts_failure get a pointer to it only on hop 0.
+    struct PreemptRecord {
+        bool recorded = false;                 // record_preempt ran (idempotent)
+        std::string response_id;               // hop 0's
+        uint64_t gen = 0;
+        std::chrono::steady_clock::time_point t0{};   // hop 0's t_completed
+        bool enabled = false;                  // gw_.preempt != nullptr when the turn started
+        PreemptResult r;                       // generate()'s result (default-constructed when !enabled)
+        bool caught = false;                   // generate()/preempt_phrase threw at the call site
+        bool validated = false;                // preempt_phrase ran (r.ok())
+        std::string why;                       // preempt_phrase's reason; "" = accepted or not validated
+        std::string phrase;                    // P ("" = none).  Never logged.
+        bool phrase_sent = false;              // P's output_text.delta was sent
+        std::optional<std::chrono::steady_clock::time_point> t_post, t_hop, t_cloud_first, t_release,
+                                                             t_submit, t_failed;
+        HopStats st;                           // hop 0: finish_hop copy, or abort(gen, &st) copy
+        bool have_stats = false;
+        LlmStreamStats ls;                     // hop 0's hs.s->stats()
+        bool have_stream = false;
+        DedupOutcome dedup = DedupOutcome::None;
+        int miss_lcp = -1;
+        bool miss_contains = false;
+        PreemptEnd end = PreemptEnd::Canceled; // until a terminal site sets it
     };
 
     // The tool wait of one hop (§4.8.7-9): the calls in model order, so whoever ends the wait (the turn
@@ -317,22 +359,31 @@ private:
     void on_tool_results(const Json & ev);
     void on_response_cancel(const Json & ev);
     std::shared_ptr<ResponseCtx> begin_turn(std::unique_lock<std::mutex> & lk);
-    void start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::shared_ptr<LlmStream> adopted,
-                                  std::string greeting_text);
+    // text: the greeting text (ctx->greeting) or the transcript (exactly the string appended to history)
+    void start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::string text);
 
     // ---- turn thread ----
-    void turn_main(std::shared_ptr<ResponseCtx> cur, std::shared_ptr<LlmStream> adopted);
+    // Hop 0 of a voice turn: Preempt::generate (without Session::mu) -> preempt_phrase -> the one cloud
+    // request with the continuation note -> run_hop with the phrase (phase4_interfaces.md §6.2).
+    void turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript);
     void greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text);
-    HopEnd run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool from_spec, bool tools_allowed);
-    std::shared_ptr<LlmStream> start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, bool tools_allowed);
+    // phrase: P on hop 0 ("" otherwise, and "" when no phrase); rec: hop 0 only, else nullptr
+    HopEnd run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool tools_allowed,
+                   const std::string & phrase, PreemptRecord * rec);
+    // hop: the hop index (the `hop chat` line, A9); phrase != "": the continuation note goes on this
+    // request's copy of the last user message only (F3)
+    std::shared_ptr<LlmStream> start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
+                                              const std::string & phrase);
+    // dd: hop 0's dedup (the drain's text goes through it), or nullptr; rec: hop 0 only, else nullptr
     void tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
-                     std::vector<ToolCall> calls, bool tools_allowed);
+                     std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec);
     ToolRound tool_round_locked(std::unique_lock<std::mutex> & lk, const std::shared_ptr<ResponseCtx> & cur,
                                 const std::vector<ToolCall> & calls);
     std::shared_ptr<ResponseCtx> next_hop_locked(const std::shared_ptr<ResponseCtx> & cur);
-
-    // ---- the speculative stream's body (an LlmStream thread; see on_early_result) ----
-    std::optional<std::string> speculative_body(LlmStream & self, uint64_t job_id, const std::string & text);
+    // A19: writes the `preempt` line (§9.1) and increments the /metrics counters (§5.5 order), both from
+    // *rec, once.  No-op when rec is null or rec->recorded.  Called with Session::mu held at every site; it
+    // needs no lock itself (it reads only *rec, writes atomics and one log line).
+    void record_preempt(PreemptRecord * rec);
 
     // ---- shared helpers; every *_locked runs under mu_ ----
     bool send_locked(Json ev, const ResponseCtx * ctx, bool force);
@@ -344,7 +395,7 @@ private:
     std::shared_ptr<ResponseCtx> cancel_active_locked(bool send_canceled, bool reset_vad, const char * reason);
     std::shared_ptr<ResponseCtx> new_response_locked();  // begin_seq_++, gen_++, a new active ctx (§4.10.5)
     void finish_response_locked(const std::shared_ptr<ResponseCtx> & ctx);
-    void discard_speculative_locked(bool cancel_asr);
+    void discard_speculative_locked(bool cancel_asr);   // Phase 4: early_id_ = 0 and the ASR cancel only
     void reset_vad_locked();
     void start_warm_locked();                           // the try-lock warm (§4.8.4)
     bool engine_ok_locked() const;                      // open and still the slot holder
@@ -380,13 +431,12 @@ private:
     std::thread turn_thread_;              // reader only (begin_turn / shutdown move it out to join)
     Vad vad_;
     std::shared_ptr<Pacer> pacer_;
-    const std::shared_ptr<LlmClient> llm_; // built by the constructor; never reassigned or reset (read by
-                                           // the early callback without Session::mu); ~Session releases it
+    const std::shared_ptr<LlmClient> llm_; // built by the constructor; never reassigned or reset; ~Session
+                                           // releases it
     LlmStreams streams_;                   // its mutex = Session::streams_mu (leaf)
-    std::shared_ptr<LlmStream> spec_llm_;  // the speculative stream (validated), with its text
-    std::string spec_llm_text_;
     uint64_t asr_segment_ = 0;             // AsrStream::begin()'s token of the open segment, for final()
-    uint64_t early_id_ = 0;                // AsrStream::early()'s id of the open segment, 0 = none
+    uint64_t early_id_ = 0;                // AsrStream::early()'s id of the open segment, 0 = none (no reader
+                                           // since Phase 4; Phase 5 cleanup candidate)
     Json history_ = Json::array();         // trimmed after every append (§4.8.10)
     std::string system_prompt_;            // built once at session.create (§4.8.1)
     Json tools_openai_ = Json::array();    // immutable after session.create (the turn thread reads it unlocked)

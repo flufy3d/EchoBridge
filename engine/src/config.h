@@ -144,15 +144,17 @@ struct ConfigError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// ECHOBRIDGE_FAULT_INJECT, test only (Q3; §3.4, §4.1.2).  Read only by the C++ server.
-enum class FaultInject { None, TtsFail, AsrEmpty, AsrEcho };
+// ECHOBRIDGE_FAULT_INJECT, test only (Q3; §3.4, §4.1.2).  Read only by the C++ server.  PreemptReject
+// (Phase 4 test #21): turn_main hands preempt_phrase an empty raw text, so the phrase is rejected (S1).
+enum class FaultInject { None, TtsFail, AsrEmpty, AsrEcho, PreemptReject };
 
-// "tts_fail" | "asr_empty" | "asr_echo" | "" (None): the /healthz fault_inject value (§4.2)
+// "tts_fail" | "asr_empty" | "asr_echo" | "preempt_reject" | "" (None): the /healthz fault_inject value (§4.2)
 inline const char * fault_inject_name(FaultInject f) {
     switch (f) {
         case FaultInject::TtsFail: return "tts_fail";
         case FaultInject::AsrEmpty: return "asr_empty";
         case FaultInject::AsrEcho: return "asr_echo";
+        case FaultInject::PreemptReject: return "preempt_reject";
         default: return "";
     }
 }
@@ -228,7 +230,7 @@ struct Settings {
     double llm_first_token_timeout_s = 8.0;
     double llm_total_timeout_s = 30.0;
     bool llm_prewarm = true;
-    bool llm_speculative = true;
+    bool preempt = true;   // PREEMPT (C++ only, Phase 4 D7): false = no local model, no phrase, no /readyz entry
     double tool_timeout_s = 25.0;          // TOOL_TIMEOUT_S
 
     // Derived from llm_url by from_env (§4.8.3-4).  A tool that builds Settings by hand sets them itself.
@@ -255,6 +257,7 @@ struct Settings {
     std::string asr_gguf = "~/models/echobridge/qwen3asr-0.6b-text-bf16.gguf";            // ASR_GGUF
     std::string asr_mmproj_gguf = "~/models/echobridge/qwen3asr-0.6b-mmproj-f16.gguf";    // ASR_MMPROJ_GGUF
     std::string vad_gguf = "~/models/echobridge/silero-vad-6.2.3-f32.gguf";               // VAD_GGUF
+    std::string preempt_gguf = "~/models/echobridge/qwen3-0.6b-q4_k_m.gguf";  // PREEMPT_GGUF (C++ only)
 
     // Test only (Q3, §3.4): ECHOBRIDGE_FAULT_INJECT
     FaultInject fault_inject = FaultInject::None;
@@ -268,13 +271,14 @@ struct Settings {
     };
 
     // Reads every key of §4.1.2 under ECHOBRIDGE_<NAME>; ignores the keys of §4.1.3 silently (no
-    // warning); fills the derived llm_* fields; expands "~" in the GGUF paths; sets the log level
+    // warning), and since Phase 4 (D1) also LLM_SPECULATIVE, which only Python still reads; fills the
+    // derived llm_* fields; expands "~" in the GGUF paths; sets the log level
     // (set_log_level(parse_log_level(log_level))); logs a set FAULT_INJECT once at WARNING (so main()
     // need not).  Throws ConfigError naming the first bad key: the config.py keys in config.py's order,
     // then LLM_URL (scheme http|https, a host, port 1-65535, no userinfo, no whitespace or control
-    // character, valid UTF-8), FAULT_INJECT (stripped, lower-cased, tts_fail|asr_empty|asr_echo), then
-    // (Server) the empty LLM_API_KEY.  Caller: main() / the tool, once, before other threads start.
-    // Blocks on nothing.
+    // character, valid UTF-8), FAULT_INJECT (stripped, lower-cased,
+    // tts_fail|asr_empty|asr_echo|preempt_reject), then (Server) the empty LLM_API_KEY.  Caller: main() /
+    // the tool, once, before other threads start.  Blocks on nothing.
     static Settings from_env(Mode mode = Mode::Server, const EnvLookup & env = nullptr);
 };
 

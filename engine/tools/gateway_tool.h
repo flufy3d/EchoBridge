@@ -15,6 +15,10 @@
 //   --speech-check MODE ...     (gw_speech)
 //   --voices-check MODE ...     (gw_voices)
 //   --json-check ...            parse_frame vs Json::parse, nesting limit, wide-object timing   (gw_text)
+//   --dedup-replay ...          PhraseDedup over recorded --llm-check chat streams (Phase 4 step 2)   (gw_text)
+//   --preempt-eval ...          pre-emptive phrase dump / parity / prompt and outcome checks (Phase 4 step 3)
+//   --preempt-bench ...         pre-emptive phrase timing under load, cancel latency, vram_mb (Phase 4 step 3)
+//                               (both gw_preempt; phase4_interfaces.md §8.1, §8.2)
 //
 // The flag sets of each mode are documented in var/bench/phase9/phase3_interfaces.md and in each
 // gw_<module>.cpp's usage text.
@@ -55,6 +59,8 @@ int llm_main(int argc, char ** argv);     // gw_llm.cpp: --llm-check
 int speech_main(int argc, char ** argv);  // gw_speech.cpp: --speech-check
 int voices_main(int argc, char ** argv);  // gw_voices.cpp: --voices-check
 int text_json_main(int argc, char ** argv);  // gw_text.cpp: --json-check (review R1/R2: text.h parse_frame)
+int dedup_replay_main(int argc, char ** argv);  // gw_text.cpp: --dedup-replay (phase4_interfaces.md §8.3, step 2)
+int preempt_main(int argc, char ** argv);       // gw_preempt.cpp: --preempt-eval, --preempt-bench (§8.1, §8.2, step 3)
 
 }  // namespace gwtool
 }  // namespace eb

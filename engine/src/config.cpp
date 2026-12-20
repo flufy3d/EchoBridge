@@ -677,7 +677,9 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     s.llm_total_timeout_s = e.number("LLM_TOTAL_TIMEOUT_S", 30.0);
     s.llm_thinking = e.choice("LLM_THINKING", "disabled", {"disabled", "enabled"});
     s.llm_prewarm = e.boolean("LLM_PREWARM", true);
-    s.llm_speculative = e.boolean("LLM_SPECULATIVE", true);
+    // Phase 4 (D1): LLM_SPECULATIVE is no longer read here (silently ignored, like the §4.1.3 keys).
+    // PREEMPT is C++ only; Env::boolean never throws, so its place does not change the error order.
+    s.preempt = e.boolean("PREEMPT", true);
     s.tool_timeout_s = e.number("TOOL_TIMEOUT_S", 25.0);
     // config.py:432 upper-cases without a strip; blank is the default here (§0 Config)
     s.log_level = py_upper_level(e.verbatim("LOG_LEVEL", "INFO"));
@@ -688,6 +690,7 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     s.asr_gguf = expand_user(e.stripped("ASR_GGUF", s.asr_gguf));
     s.asr_mmproj_gguf = expand_user(e.stripped("ASR_MMPROJ_GGUF", s.asr_mmproj_gguf));
     s.vad_gguf = expand_user(e.stripped("VAD_GGUF", s.vad_gguf));
+    s.preempt_gguf = expand_user(e.stripped("PREEMPT_GGUF", s.preempt_gguf));
 
     // §4.1.1: a URL httplib cannot use exits now instead of failing every turn; the value is never
     // printed (a query string may carry a key)
@@ -702,12 +705,14 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
         throw ConfigError("ECHOBRIDGE_LLM_URL gives no usable models URL: " + why);  // unreachable: only the path grows
     }
 
-    // Q3 (§3.4): parsed like config.py _env_choice
-    const std::string fault = e.choice("FAULT_INJECT", "", {"asr_echo", "asr_empty", "tts_fail"});
-    s.fault_inject = fault == "tts_fail"  ? FaultInject::TtsFail
-                   : fault == "asr_empty" ? FaultInject::AsrEmpty
-                   : fault == "asr_echo"  ? FaultInject::AsrEcho
-                                          : FaultInject::None;
+    // Q3 (§3.4): parsed like config.py _env_choice (choices in sorted order, as the error message lists
+    // them).  preempt_reject: Phase 4 test #21 only (contract §5.4, F51).
+    const std::string fault = e.choice("FAULT_INJECT", "", {"asr_echo", "asr_empty", "preempt_reject", "tts_fail"});
+    s.fault_inject = fault == "tts_fail"       ? FaultInject::TtsFail
+                   : fault == "asr_empty"      ? FaultInject::AsrEmpty
+                   : fault == "asr_echo"       ? FaultInject::AsrEcho
+                   : fault == "preempt_reject" ? FaultInject::PreemptReject
+                                               : FaultInject::None;
 
     // CHG §4.1.1: Py fails later, at DeepSeekLLM() (llm_deepseek.py:31-32), and every WS then gets 1006
     if (mode == Mode::Server && s.llm_api_key.empty()) {

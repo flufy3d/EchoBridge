@@ -33,6 +33,9 @@ void usage() {
         "  --speech-check MODE [...]     pacer / TTS worker checks\n"
         "  --voices-check MODE [...]     registry / config / voice codes checks\n"
         "  --json-check [...]            client frame parser (text.h parse_frame) checks\n"
+        "  --dedup-replay [...]          PhraseDedup replay of recorded --llm-check chat streams\n"
+        "  --preempt-eval [...]          pre-emptive phrase dump / parity, --prompt-check, --outcome-check\n"
+        "  --preempt-bench [...]         pre-emptive phrase timing (idle / TTS / ASR load), cancel latency, vram_mb\n"
         "  MODE --help                   the mode's own flags\n");
 }
 
@@ -146,6 +149,12 @@ int main(int argc, char ** argv) {
         }
         if (mode == "--json-check") {
             return eb::gwtool::text_json_main(argc - 1, argv + 1);
+        }
+        if (mode == "--dedup-replay") {
+            return eb::gwtool::dedup_replay_main(argc - 1, argv + 1);
+        }
+        if (mode == "--preempt-eval" || mode == "--preempt-bench") {
+            return eb::gwtool::preempt_main(argc - 1, argv + 1);
         }
     } catch (const std::exception & e) {
         fprintf(stderr, "%s: %s\n", mode.c_str(), e.what());

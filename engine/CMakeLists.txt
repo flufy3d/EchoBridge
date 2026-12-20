@@ -91,6 +91,7 @@ add_library(echobridge_gateway STATIC
     src/llm.cpp
     src/speech.cpp
     src/session.cpp
+    src/preempt.cpp
     "${EB_HTTPLIB_CPP}")
 # PUBLIC: httplib.h's class layout depends on it, so every user of the header must agree with httplib.cpp
 target_compile_definitions(echobridge_gateway PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -100,13 +101,15 @@ add_executable(echobridge-server src/server.cpp)
 target_link_libraries(echobridge-server PRIVATE echobridge_gateway)
 
 # test-only (plan §3.1, Appendix A row 15): --selftest, --vad-dump, --vad-events, --llm-check,
-# --speech-check, --voices-check; never shipped, never started by the black-box harness
+# --speech-check, --voices-check, --json-check, --dedup-replay, --preempt-eval, --preempt-bench (Phase 4);
+# never shipped, never started by the black-box harness
 add_executable(echobridge-gateway-tool
     tools/gateway_tool.cpp
     tools/gw_text.cpp
     tools/gw_vad.cpp
     tools/gw_voices.cpp
     tools/gw_llm.cpp
-    tools/gw_speech.cpp)
+    tools/gw_speech.cpp
+    tools/gw_preempt.cpp)
 target_include_directories(echobridge-gateway-tool PRIVATE tools)
 target_link_libraries(echobridge-gateway-tool PRIVATE echobridge_gateway)

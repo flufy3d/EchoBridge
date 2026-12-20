@@ -1,6 +1,10 @@
 // Speech out (phase 3 plan §4.9.3-6): the per-session Pacer (port of src/echobridge/pacer.py) and the
 // process-wide TtsWorker (the cache and voice rules of src/echobridge/tts.py VLLMTTSClient, with the
 // synthesis in-process through eb::Tts).  Threads, locks and the stop rule: speech.h.
+// Phase 4 (phase4_interfaces.md §5.3): frame holes, stall_max_ms, chunk_frames, capped, last_frame_at,
+// abort(gen, &st) and the pure classify_dead_air.  Rev. 5 (§5.3 "Rev. 5 additions", A23, D10): the
+// leading-silence trim in push_pcm (Pacer::Impl::accept_pcm), HopStats::lead_trim_ms, the all-silent-hop
+// release before the padded tail.
 
 #include "speech.h"
 
@@ -21,8 +25,10 @@ using Clock = std::chrono::steady_clock;
 
 // pacer.py:30 interval = 0.020
 constexpr auto kFrameInterval = std::chrono::milliseconds(20);
+constexpr double kFrameMs = 20.0;   // kFrameInterval in ms (one frame of audio)
 // s16 mono at 24 kHz
 constexpr size_t kBytesPerMs = (size_t) kTtsSampleRate * 2 / 1000;
+constexpr size_t kFrameSamples = kFrameBytes / sizeof(int16_t);   // 480
 // tts.py:480, 486: a cached PCM goes to the pacer in 4800-byte (100 ms) blocks.  Kept so a cache hit
 // meets the queue bound (and a stop) at the same granularity as in Python.
 constexpr size_t kHitBlockSamples = 2400;
@@ -35,6 +41,19 @@ inline int64_t now_ns() {
 
 inline double ms_between(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// Rev. 5 (plan §2.10a): one 20 ms frame (480 s16 samples, the engine's native little-endian PCM) is audible at
+// RMS >= kTrimAudibleRms, the absolute floor of the plan §6.1 rule (its relative "5 % of the loudest frame"
+// part cannot be known while streaming).  Compared as a sum of squares, exact in int64 and in double.
+inline bool frame_audible(const char * frame) {
+    int64_t ss = 0;
+    for (size_t i = 0; i < kFrameSamples; i++) {
+        int16_t s;
+        memcpy(&s, frame + i * sizeof(int16_t), sizeof(int16_t));
+        ss += (int64_t) s * s;
+    }
+    return (double) ss >= kTrimAudibleRms * kTrimAudibleRms * (double) kFrameSamples;
 }
 
 // The job running on the TTS worker (a synthesis or a cache-hit push).  It lives on the worker's stack;
@@ -90,6 +109,12 @@ struct Pacer::Impl {
     bool started = false;                  // output_audio.started sent for this hop
     Clock::time_point t_begin{}, deadline{};
     HopStats stats;
+    size_t pushed_bytes = 0;               // PCM bytes queued for the hop, post-trim (chunk_frames, phase 4)
+    // rev. 5 (D10, plan §2.10a): the hop's leading-silence trim.  While `trimming`, nothing is queued: whole
+    // silent frames wait in lead_hold, the bytes of the next, incomplete frame in lead_carry.
+    bool trimming = false;                 // the hop has not met its first audible frame yet
+    std::string lead_hold;                 // held silent frames, oldest first (<= kLeadKeepFrames whole frames)
+    std::string lead_carry;                // pushed bytes not yet a whole frame (< kFrameBytes)
     RunningJob * job = nullptr;            // the worker's running job on this pacer (stop rule)
 
     Impl(PacerSink s, int queue_ms)
@@ -115,12 +140,16 @@ struct Pacer::Impl {
         }
     }
 
-    // Ends the current hop: queued PCM dropped, nothing more is sent for gen, every waiter woken.
+    // Ends the current hop: queued PCM dropped (and the trim's held bytes), nothing more is sent for gen,
+    // every waiter woken.
     void end_hop(HopResult r) {
         hop = Hop::Ended;
         result = r;
         buf.clear();
         off = 0;
+        trimming = false;
+        lead_hold.clear();
+        lead_carry.clear();
         finishing = false;
         if (r != HopResult::Done) {
             stop_job_upto(gen);   // SendFailed / Aborted / TtsFailed: gen's TTS work is over too
@@ -128,6 +157,53 @@ struct Pacer::Impl {
         cv_finish.notify_all();
         cv_push.notify_all();
         cv_thread.notify_all();
+    }
+
+    // Queues PCM for the live hop (the frame queue proper; frame indices count these bytes).
+    void enqueue(const char * p, size_t nbytes) {
+        buf.append(p, nbytes);
+        pushed_bytes += nbytes;
+    }
+
+    // Rev. 5: ends the trim for the hop: the held frames (oldest first) and the carry are queued as they are.
+    // Called at the first audible frame (the carry is then that frame) and, for a hop that never had one, at
+    // its end before the padded tail (run(), the all-silent-hop release).
+    void release_lead() {
+        enqueue(lead_hold.data(), lead_hold.size());
+        enqueue(lead_carry.data(), lead_carry.size());
+        lead_hold.clear();
+        lead_carry.clear();
+        trimming = false;
+    }
+
+    // push_pcm's bytes for the live hop (rev. 5, D10, plan §2.10a).  While trimming, the bytes complete
+    // frames on the hop's own 960-byte grid (the carry keeps a remainder below 960 B, as the queue does
+    // after the trim); each complete frame is tested: a silent one enters the kLeadKeepFrames ring and the
+    // frame it pushes out is dropped (lead_trim_ms += 20); the first audible one releases the ring, itself
+    // and the rest of the push.  Nothing after that frame is ever tested or dropped.
+    void accept_pcm(const char * p, size_t nbytes) {
+        while (trimming && nbytes > 0) {
+            const size_t take = std::min(kFrameBytes - lead_carry.size(), nbytes);
+            lead_carry.append(p, take);
+            p += take;
+            nbytes -= take;
+            if (lead_carry.size() < kFrameBytes) {
+                break;   // the push ended inside a frame
+            }
+            if (frame_audible(lead_carry.data())) {
+                release_lead();
+            } else {
+                lead_hold.append(lead_carry);
+                lead_carry.clear();
+                if (lead_hold.size() > (size_t) kLeadKeepFrames * kFrameBytes) {
+                    lead_hold.erase(0, kFrameBytes);
+                    stats.lead_trim_ms += kFrameMs;
+                }
+            }
+        }
+        if (nbytes > 0) {
+            enqueue(p, nbytes);
+        }
     }
 
     JobStatus job_status_locked(uint64_t g) const {
@@ -229,6 +305,7 @@ void Pacer::Impl::run() {
         }
         const uint64_t g = gen;
         const size_t avail = queued();
+        bool padded = false;   // the hop's padded tail frame (never checked for a hole, phase 4)
         if (avail >= kFrameBytes) {
             // pacer.py:98-110: frames are cut from the carried bytes; the remainder waits for the next
             // push instead of being padded (padding every read was an audible click every ~2 s)
@@ -237,6 +314,14 @@ void Pacer::Impl::run() {
             compact();
             cv_push.notify_all();
         } else if (finishing && pending_chunks == 0) {
+            if (trimming) {
+                // rev. 5: the hop's last chunk ended and no frame was audible (nothing is queued while
+                // trimming): the held frames and the remainder go out before the padded tail, so the hop keeps
+                // the Phase 3 shape (started, frames, done).  Here, not in finish_hop itself, because chunks
+                // still pending at that call keep the trim until they end.
+                release_lead();
+                continue;
+            }
             if (avail == 0) {
                 // pacer.py:116-117: audio.done only if started; it follows the last frame's interval
                 if (started) {
@@ -254,6 +339,7 @@ void Pacer::Impl::run() {
             memset(frame.data() + avail, 0, kFrameBytes - avail);
             off += avail;
             compact();
+            padded = true;
         } else {
             cv_thread.wait(lk);
             continue;
@@ -290,6 +376,16 @@ void Pacer::Impl::run() {
         if (stats.frames == 1) {
             stats.first_frame_ms = ms_between(t_begin, now);
         }
+        // phase 4 (interfaces §5.3): `deadline` is still this frame's scheduled send time.  Frame 0's wait
+        // (the first PCM) and the padded tail are not stalls.
+        if (!padded && stats.frames >= 2) {
+            const double late = ms_between(deadline, now);
+            stats.stall_max_ms = std::max(stats.stall_max_ms, std::max(0.0, late));
+            if (late >= kDeadAirMs) {
+                stats.holes.push_back(FrameHole{deadline, late, stats.frames - 1});
+            }
+        }
+        stats.last_frame_at = now;
         // pacer.py:83-90: a fixed 20 ms deadline; when behind, restart the clock from now instead of
         // bursting to catch up, so the client is never more than one frame ahead
         deadline += kFrameInterval;
@@ -355,7 +451,11 @@ void Pacer::begin_hop(uint64_t g) {
     im.buf.clear();
     im.off = 0;
     im.started = false;
-    im.stats = HopStats{};
+    im.stats = HopStats{};   // chunk_frames and capped ordinals restart per hop
+    im.pushed_bytes = 0;
+    im.trimming = true;      // rev. 5: every hop (= every response) starts with its leading-silence trim
+    im.lead_hold.clear();
+    im.lead_carry.clear();
     im.t_begin = im.deadline = Clock::now();   // pacer.py:68: the clock starts with the hop
     if (g <= im.aborted_max) {
         // a cancel landed between begin_turn and this call: the hop is born aborted
@@ -408,17 +508,27 @@ bool Pacer::push_pcm(uint64_t g, const int16_t * pcm, size_t n) {
         return false;
     }
     if (n > 0) {
-        im.buf.append(reinterpret_cast<const char *>(pcm), n * sizeof(int16_t));
-        im.cv_thread.notify_all();
+        const size_t queued_before = im.pushed_bytes;
+        im.accept_pcm(reinterpret_cast<const char *>(pcm), n * sizeof(int16_t));   // rev. 5: the trim
+        if (im.pushed_bytes != queued_before) {
+            im.cv_thread.notify_all();
+        }
     }
     return true;
 }
 
-void Pacer::chunk_done(uint64_t g, bool ok) {
+void Pacer::chunk_done(uint64_t g, bool ok, bool capped) {
     Impl & im = *impl_;
     std::lock_guard<std::mutex> lk(im.mu);
     if (!im.live(g)) {
         return;
+    }
+    // phase 4 (interfaces §5.3): floor, not ceiling: a remainder below 960 B rides in the next chunk's first
+    // frame (the junction frame), so the entry is that frame's index.  Rev. 5: queued (post-trim) bytes only,
+    // so a chunk that ends while the hop is still trimming gets the frames queued so far (0 when none).
+    im.stats.chunk_frames.push_back((int) (im.pushed_bytes / kFrameBytes));
+    if (capped) {
+        im.stats.capped.push_back((int) im.stats.chunk_frames.size() - 1);
     }
     if (im.pending_chunks > 0) {
         im.pending_chunks--;
@@ -433,7 +543,7 @@ void Pacer::chunk_done(uint64_t g, bool ok) {
     im.cv_thread.notify_all();
 }
 
-void Pacer::abort(uint64_t g) {
+void Pacer::abort(uint64_t g, HopStats * out) {
     Impl & im = *impl_;
     std::lock_guard<std::mutex> lk(im.mu);
     if (g > im.aborted_max) {
@@ -444,6 +554,11 @@ void Pacer::abort(uint64_t g) {
         im.end_hop(HopResult::Aborted);
     }
     im.cv_push.notify_all();
+    // phase 4: the hop's stats as finish_hop copies them (only for the current gen, live or ended); the
+    // pacer thread re-checks live(g) before it counts a frame, so nothing changes them after this point
+    if (out && g != 0 && g == im.gen) {
+        *out = im.stats;
+    }
 }
 
 bool Pacer::live(uint64_t g) const {
@@ -456,6 +571,60 @@ bool Pacer::tts_failed(uint64_t g) const {
     const Impl & im = *impl_;
     std::lock_guard<std::mutex> lk(im.mu);
     return g != 0 && im.failed_gen == g;
+}
+
+// ================================================================================================
+// Dead-air attribution (phase4_interfaces.md §5.3, A6; plan §6.1 / §6.2)
+// ================================================================================================
+
+const char * dead_air_class_name(DeadAirClass c) {
+    switch (c) {
+        case DeadAirClass::WaitOk: return "wait_ok";
+        case DeadAirClass::WaitRetried: return "wait_retried";
+        case DeadAirClass::Gateway: return "gateway";
+        case DeadAirClass::Fail: return "fail";
+        case DeadAirClass::Runaway: return "runaway";
+    }
+    return "?";
+}
+
+int DeadAirCounts::total() const {
+    int t = 0;
+    for (int v : n) {
+        t += v;
+    }
+    return t;
+}
+
+DeadAirCounts classify_dead_air(const DeadAirInput & in) {
+    DeadAirCounts c;
+    if (!in.st) {
+        return c;
+    }
+    const HopStats & st = *in.st;
+    auto add = [&](DeadAirClass k) { c.n[(int) k]++; };
+    // fail: the silence from the last frame's end to the failure decision (the pacer sends nothing after
+    // pacer_->abort, so no frame closes it)
+    if (in.t_failed && st.frames >= 1 &&
+        ms_between(st.last_frame_at + kFrameInterval, *in.t_failed) >= kDeadAirMs) {
+        add(DeadAirClass::Fail);
+    }
+    // runaway: P's own chunk (ordinal 0 when P was spoken) ended at the frame cap
+    if (in.phrase_spoken && std::find(st.capped.begin(), st.capped.end(), 0) != st.capped.end()) {
+        add(DeadAirClass::Runaway);
+    }
+    for (const FrameHole & h : st.holes) {
+        // a hole inside P's own frames is never provider wait (the junction rule, F48); while P's chunk has
+        // not ended, every hole is inside P
+        if (in.phrase_spoken && (st.chunk_frames.empty() || h.frame < st.chunk_frames[0])) {
+            add(DeadAirClass::Gateway);
+        } else if (!in.t_release || h.start < *in.t_release) {
+            add(in.clean_request ? DeadAirClass::WaitOk : DeadAirClass::WaitRetried);
+        } else {
+            add(DeadAirClass::Gateway);
+        }
+    }
+    return c;
 }
 
 // ================================================================================================
@@ -768,12 +937,14 @@ void TtsWorker::Impl::run_job(Job & job) {
         return;
     }
     const bool stopped = rj.stop.load();
+    // the frame-cap condition, once: the WARN below and chunk_done's `capped` (phase 4, interfaces §5.3)
+    const bool capped = ok && !stopped && !ts.cancelled && !ts.eos;
     // p3_tts_runaway/VERIFY.md: only a synthesis that ended on the codec EOS is replayed; one cut by the frame
     // cap (a sampled run that never reached EOS, tts.h TtsParams::frame_budget_*) is played once and synthesized
     // afresh next time
     if (ok && !stopped && !ts.cancelled && ts.eos && !collected.empty()) {
         lru_put(key, std::move(collected));
-    } else if (ok && !stopped && !ts.cancelled && !ts.eos) {
+    } else if (capped) {
         EB_LOGW("tts", "synthesis hit the frame cap, not cached: voice=%s bytes=%zu frames=%d frame_limit=%d "
                 "text_tokens=%d", voice.c_str(), job.chunk.size(), ts.frames, ts.frame_limit, ts.text_tokens);
     }
@@ -804,7 +975,7 @@ void TtsWorker::Impl::run_job(Job & job) {
         EB_LOGW("tts", "synthesis failed gen=%llu voice=%s bytes=%zu", (unsigned long long) job.gen, voice.c_str(),
                 job.chunk.size());
     }
-    job.pacer->chunk_done(job.gen, ok);
+    job.pacer->chunk_done(job.gen, ok, capped);
 }
 
 TtsWorker::TtsWorker(std::unique_ptr<Tts> tts, std::string default_voice, bool fail_session_jobs)

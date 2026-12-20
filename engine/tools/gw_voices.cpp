@@ -87,7 +87,7 @@ Json settings_json(const Settings & s, bool mask) {
     j["llm_first_token_timeout_s"] = num(s.llm_first_token_timeout_s);
     j["llm_total_timeout_s"] = num(s.llm_total_timeout_s);
     j["llm_prewarm"] = s.llm_prewarm;
-    j["llm_speculative"] = s.llm_speculative;
+    j["preempt"] = s.preempt;
     j["tool_timeout_s"] = num(s.tool_timeout_s);
     j["llm_origin"] = s.llm_origin;
     j["llm_path"] = s.llm_path;
@@ -97,6 +97,7 @@ Json settings_json(const Settings & s, bool mask) {
     j["asr_gguf"] = s.asr_gguf;
     j["asr_mmproj_gguf"] = s.asr_mmproj_gguf;
     j["vad_gguf"] = s.vad_gguf;
+    j["preempt_gguf"] = s.preempt_gguf;
     j["fault_inject"] = fault_inject_name(s.fault_inject);
     return j;
 }

@@ -5,8 +5,9 @@
 //   main     reads the config, binds, starts the loader and signal threads, runs listen_after_bind()
 //            (returns once server.stop() ran and every handler returned), joins, tears the engines down.
 //            A model load still running kLoaderGraceMs after that is not waited for: _exit (R9).
-//   loader   loads VAD, ASR, TTS and the voices, publishes /readyz state, then stores `ready`.  Blocks on
-//            model loads (seconds; a cold one tens of seconds); checks shutting_down between steps.
+//   loader   loads VAD, ASR, TTS and the voices, then (PREEMPT=1, Phase 4) the pre-emptive phrase model,
+//            publishes /readyz state, then stores `ready`.  Blocks on model loads (seconds; a cold one tens of
+//            seconds); checks shutting_down between steps.
 //   signal   sigwait(SIGINT, SIGTERM) -> §4.12 steps 1-2.  Blocks in sigwait; step 1 can block ≤ 5 s in the
 //            active session's ws.close() to a silent peer (under slot_mu and that Session::mu, §2.4).
 //   httplib  pool threads: HTTP handlers (never block on an engine or a session lock) and one thread per
@@ -27,9 +28,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -57,6 +60,30 @@ double round1(double v) {
 
 double round2(double v) {
     return std::round(v * 100.0) / 100.0;
+}
+
+// printf-style append to a std::string (the /metrics builder)
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+void appendf(std::string & out, const char * fmt, ...) {
+    char buf[1536];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    if ((size_t) n < sizeof buf) {
+        out.append(buf, (size_t) n);
+        return;
+    }
+    std::string big((size_t) n + 1, '\0');
+    va_start(ap, fmt);
+    vsnprintf(&big[0], big.size(), fmt, ap);
+    va_end(ap);
+    out.append(big.data(), (size_t) n);
 }
 
 double seconds_since(Clock::time_point t0) {
@@ -241,6 +268,11 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
         tts["voices_failed"] = string_array(st->voices_failed);
         workers["tts"] = std::move(tts);
         workers["vad"] = worker_json(st->vad);
+        if (st->preempt_enabled) {
+            // Phase 4 (D7, CHG-12): {ok, state, model, load_s, load_error, vram_mb}; absent with PREEMPT=0, so
+            // the JSON shape is then Phase 3's
+            workers["preempt"] = worker_json(st->preempt);
+        }
         Json j = Json::object();
         j["ok"] = ok;
         j["service"] = kService;
@@ -260,27 +292,71 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
     });
 
     svr.Get("/metrics", [&gw](const httplib::Request &, httplib::Response & res) {
-        // app.py:347-388 minus the GPU and ASR-health series (DROP, not frozen)
-        char buf[1536];
-        snprintf(buf, sizeof buf,
-                 "# HELP echobridge_up Gateway process is serving.\n"
-                 "# TYPE echobridge_up gauge\n"
-                 "echobridge_up 1\n"
-                 "# HELP echobridge_uptime_seconds Gateway process uptime.\n"
-                 "# TYPE echobridge_uptime_seconds gauge\n"
-                 "echobridge_uptime_seconds %.1f\n"
-                 "# HELP echobridge_rss_mb Gateway resident set size.\n"
-                 "# TYPE echobridge_rss_mb gauge\n"
-                 "echobridge_rss_mb %.1f\n"
-                 "# HELP echobridge_active_session Active device session (0/1).\n"
-                 "# TYPE echobridge_active_session gauge\n"
-                 "echobridge_active_session %d\n"
-                 "# HELP echobridge_info Static build information.\n"
-                 "# TYPE echobridge_info gauge\n"
-                 "echobridge_info{version=\"%s\"} 1\n",
-                 uptime_s(gw), rss_mb(), gw.slot.holder() ? 1 : 0, kVersion);
+        // app.py:347-388 minus the GPU and ASR-health series (DROP, not frozen).  The five core series are
+        // byte for byte Phase 3's; then the four Phase 4 counter families (D5, CHG-11), the same shape with
+        // PREEMPT=1 and PREEMPT=0, every label value printed from process start (zeros included).
+        std::string body;
+        appendf(body,
+                "# HELP echobridge_up Gateway process is serving.\n"
+                "# TYPE echobridge_up gauge\n"
+                "echobridge_up 1\n"
+                "# HELP echobridge_uptime_seconds Gateway process uptime.\n"
+                "# TYPE echobridge_uptime_seconds gauge\n"
+                "echobridge_uptime_seconds %.1f\n"
+                "# HELP echobridge_rss_mb Gateway resident set size.\n"
+                "# TYPE echobridge_rss_mb gauge\n"
+                "echobridge_rss_mb %.1f\n"
+                "# HELP echobridge_active_session Active device session (0/1).\n"
+                "# TYPE echobridge_active_session gauge\n"
+                "echobridge_active_session %d\n"
+                "# HELP echobridge_info Static build information.\n"
+                "# TYPE echobridge_info gauge\n"
+                "echobridge_info{version=\"%s\"} 1\n",
+                uptime_s(gw), rss_mb(), gw.slot.holder() ? 1 : 0, kVersion);
+        // Memory order (A7, session.h GatewayCounters): the six phrases with acquire first, then the rest
+        // relaxed, so a turn whose phrases increment is seen also shows its dedup, dead_air and llm_streams.
+        // No lock and no engine call (the rule above).
+        const eb::GatewayCounters & c = gw.counters;
+        unsigned long long phrases[eb::kPhraseOutcomes];
+        for (int i = 0; i < eb::kPhraseOutcomes; ++i) {
+            phrases[i] = (unsigned long long) c.phrases[i].load(std::memory_order_acquire);
+        }
+        unsigned long long dedup[eb::kDedupOutcomes];
+        for (int i = 0; i < eb::kDedupOutcomes; ++i) {
+            dedup[i] = (unsigned long long) c.dedup[i].load(std::memory_order_relaxed);
+        }
+        unsigned long long dead_air[eb::kDeadAirClasses];
+        for (int i = 0; i < eb::kDeadAirClasses; ++i) {
+            dead_air[i] = (unsigned long long) c.dead_air[i].load(std::memory_order_relaxed);
+        }
+        const unsigned long long streams = (unsigned long long) c.llm_streams.load(std::memory_order_relaxed);
+        body += "# HELP echobridge_preempt_phrases_total Voice turns by pre-emptive phrase outcome.\n"
+                "# TYPE echobridge_preempt_phrases_total counter\n";
+        for (int i = 0; i < eb::kPhraseOutcomes; ++i) {
+            appendf(body, "echobridge_preempt_phrases_total{outcome=\"%s\"} %llu\n",
+                    eb::phrase_outcome_name((eb::PhraseOutcome) i), phrases[i]);
+        }
+        body += "# HELP echobridge_preempt_dedup_total Hop-0 replies after a spoken phrase, by dedup outcome.\n"
+                "# TYPE echobridge_preempt_dedup_total counter\n";
+        for (int i = 0; i < eb::kDedupOutcomes; ++i) {
+            if ((eb::DedupOutcome) i == eb::DedupOutcome::None) {
+                continue;  // never incremented, never exported
+            }
+            appendf(body, "echobridge_preempt_dedup_total{outcome=\"%s\"} %llu\n",
+                    eb::dedup_outcome_name((eb::DedupOutcome) i), dedup[i]);
+        }
+        body += "# HELP echobridge_dead_air_spans_total Server-detected hop-0 dead-air spans by class (frame holes "
+                ">= 300 ms).\n"
+                "# TYPE echobridge_dead_air_spans_total counter\n";
+        for (int i = 0; i < eb::kDeadAirClasses; ++i) {
+            appendf(body, "echobridge_dead_air_spans_total{class=\"%s\"} %llu\n",
+                    eb::dead_air_class_name((eb::DeadAirClass) i), dead_air[i]);
+        }
+        body += "# HELP echobridge_llm_streams_total Cloud chat streams started.\n"
+                "# TYPE echobridge_llm_streams_total counter\n";
+        appendf(body, "echobridge_llm_streams_total %llu\n", streams);
         res.status = 200;
-        res.set_content(buf, "text/plain; charset=utf-8");
+        res.set_content(body, "text/plain; charset=utf-8");
     });
 
     svr.Get("/voices", [&gw](const httplib::Request & req, httplib::Response & res) {
@@ -568,11 +644,13 @@ void loader_main(eb::GatewayContext & gw) {
     if (tts_err.empty()) {
         tts_err = file_error(s.tts_mmproj_gguf, "ECHOBRIDGE_TTS_MMPROJ_GGUF");
     }
+    // Phase 4 (D7): a missing preempt GGUF fails its worker (503) before anything is loaded
+    const std::string preempt_err = s.preempt ? file_error(s.preempt_gguf, "ECHOBRIDGE_PREEMPT_GGUF") : std::string();
 
     // The first device query creates the CUDA context (≈ 236-250 MiB, PHASE9.md:428, 593); vram_mb is
     // measured after it, so it excludes the context (§4.2)
     ggml_backend_dev_t gpu = nullptr;
-    if (asr_err.empty() || tts_err.empty()) {
+    if (asr_err.empty() || tts_err.empty() || (s.preempt && preempt_err.empty())) {
         eb::backend_init_once();
         gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         if (gpu) {
@@ -622,9 +700,9 @@ void loader_main(eb::GatewayContext & gw) {
         st.asr.vram_mb = gpu ? mib_used(f0, device_free(gpu)) : 0;
         if (ok) {
             gw.asr = std::move(asr);
+            // Phase 4 (D1): no early callback (the speculative cloud start is gone); AsrStream's own early
+            // pass stays, and a default-constructed EarlyFn is never called
             gw.asr_stream = std::make_unique<eb::AsrStream>(*gw.asr);
-            gw.asr_stream->set_early_callback(
-                [&gw](uint64_t id, const eb::AsrResult & r) { eb::Session::on_early_result(gw, id, r); });
             st.asr.state = eb::LoadState::Loaded;
         } else {
             st.asr.state = eb::LoadState::Failed;
@@ -645,12 +723,61 @@ void loader_main(eb::GatewayContext & gw) {
     }
     gw.publish_status(st);
 
+    // Preempt (Phase 4, D7): after TTS and the pins, so vram_mb is this model alone (both warm-up passes
+    // included, plan §5).  Not interruptible: SIGINT during it waits for its end (≈ 0.5 s warm), or the
+    // main thread's kLoaderGraceMs rule ends the process (a cold load from the HDD-backed disk).
+    if (stopping()) {
+        return;
+    }
+    if (s.preempt) {
+        if (!preempt_err.empty()) {
+            st.preempt.state = eb::LoadState::Failed;
+            st.preempt.load_error = preempt_err;
+            EB_LOGE(kTag, "preempt load failed: %s", preempt_err.c_str());
+        } else {
+            const size_t f0 = device_free(gpu);
+            const auto t0 = Clock::now();
+            std::string err;
+            bool ok = false;
+            std::unique_ptr<eb::Preempt> p;
+            try {
+                p = std::make_unique<eb::Preempt>();
+                eb::PreemptParams pp;  // the explicit context sizes (F46): n_ctx 2048, n_batch/n_ubatch 512, n_outputs_max 1
+                pp.model_path = s.preempt_gguf;
+                ok = p->load(pp, &err);  // warm-up included (max-length prompt, then a typical one)
+            } catch (const std::exception & e) {
+                ok = false;
+                err = e.what();
+            } catch (...) {
+                ok = false;
+                err = "exception";
+            }
+            st.preempt.load_s = seconds_since(t0);
+            st.preempt.vram_mb = gpu ? mib_used(f0, device_free(gpu)) : 0;  // the ASR/TTS pattern
+            if (ok && p) {
+                const eb::PreemptInfo info = p->info();
+                gw.preempt = std::move(p);
+                st.preempt.state = eb::LoadState::Loaded;
+                EB_LOGI(kTag, "preempt loaded model=%s load_s=%.2f vram_mb=%d model_mib=%.1f n_ctx=%d n_batch=%d "
+                        "n_ubatch=%d n_outputs_max=%d warmup_ms=%.1f", s.preempt_gguf.c_str(), st.preempt.load_s,
+                        st.preempt.vram_mb, (double) info.model_bytes / (1024.0 * 1024.0), info.n_ctx, info.n_batch,
+                        info.n_ubatch, info.n_outputs_max, info.warmup_ms);
+            } else {
+                st.preempt.state = eb::LoadState::Failed;
+                st.preempt.load_error = "Preempt::load failed: " + err;
+                EB_LOGE(kTag, "preempt load failed: %s", err.c_str());
+            }
+        }
+        gw.publish_status(st);
+    }
+
     if (stopping()) {
         return;
     }
     if (!st.all_loaded()) {
-        EB_LOGW(kTag, "not ready: asr=%s tts=%s vad=%s", eb::load_state_name(st.asr.state),
-                eb::load_state_name(st.tts.state), eb::load_state_name(st.vad.state));
+        EB_LOGW(kTag, "not ready: asr=%s tts=%s vad=%s preempt=%s", eb::load_state_name(st.asr.state),
+                eb::load_state_name(st.tts.state), eb::load_state_name(st.vad.state),
+                st.preempt_enabled ? eb::load_state_name(st.preempt.state) : "off");
         return;
     }
     if (gpu) {
@@ -662,9 +789,15 @@ void loader_main(eb::GatewayContext & gw) {
         st.gpu.free_mb = (int) (free >> 20);
     }
     gw.publish_status(st);
-    gw.ready.store(true);  // after every engine member is set: readers check `ready` first
-    EB_LOGI(kTag, "ready in %.1f s (asr %.1f s %d MiB, tts %.1f s %d MiB, vad %.2f s)", seconds_since(t_start),
-            st.asr.load_s, st.asr.vram_mb, st.tts.load_s, st.tts.vram_mb, st.vad.load_s);
+    gw.ready.store(true);  // after every engine member is set (preempt included): readers check `ready` first
+    char preempt_part[64];
+    if (st.preempt_enabled) {
+        snprintf(preempt_part, sizeof preempt_part, "preempt %.1f s %d MiB", st.preempt.load_s, st.preempt.vram_mb);
+    } else {
+        snprintf(preempt_part, sizeof preempt_part, "preempt off");
+    }
+    EB_LOGI(kTag, "ready in %.1f s (asr %.1f s %d MiB, tts %.1f s %d MiB, vad %.2f s, %s)", seconds_since(t_start),
+            st.asr.load_s, st.asr.vram_mb, st.tts.load_s, st.tts.vram_mb, st.vad.load_s, preempt_part);
 }
 
 }  // namespace
@@ -689,9 +822,7 @@ int main() {
 
     eb::GatewayContext gw(std::move(settings));
     const eb::Settings & s = gw.settings;
-    if (s.fault_inject != eb::FaultInject::None) {
-        EB_LOGW(kTag, "ECHOBRIDGE_FAULT_INJECT=%s: test-only fault injection is on", eb::fault_inject_name(s.fault_inject));
-    }
+    // (Settings::from_env already logged a set FAULT_INJECT once at WARNING: PHASE9 §4.8, no second line here)
     gw.voices = eb::VoiceRegistry::load(s);  // before listen(), so /voices answers while models load
     {
         eb::ReadyStatus st;
@@ -700,6 +831,10 @@ int main() {
         st.tts.model = s.tts_talker_gguf;
         st.tts.mmproj = s.tts_mmproj_gguf;
         st.vad.model = s.vad_gguf;
+        st.preempt_enabled = s.preempt;  // Phase 4: false = no workers.preempt and not in all_loaded
+        if (s.preempt) {
+            st.preempt.model = s.preempt_gguf;
+        }
         gw.publish_status(std::move(st));
     }
 
@@ -781,13 +916,15 @@ int main() {
     }
     loader.join();
     const auto t_teardown = Clock::now();
-    // §4.12 step 3 / interfaces §6.6: TTS worker, then the AsrStream worker, then the engines
+    // §4.12 step 3 / interfaces §6.6: TTS worker, then the AsrStream worker, then the engines.  Phase 4 (F27):
+    // preempt last, after every handler returned (no turn thread can be inside generate()).
     if (gw.tts) {
         gw.tts->stop();
     }
     gw.asr_stream.reset();
     gw.asr.reset();
     gw.tts.reset();
+    gw.preempt.reset();
     const double teardown_ms = eb::ms_since(t_teardown);
     if (signalled.load()) {
         EB_LOGI(kTag, "stopped: signal -> handlers done %.0f ms, loader join %.0f ms, engine teardown %.0f ms",
