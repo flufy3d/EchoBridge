@@ -3,7 +3,8 @@
 > 状态：**阶段 0 完成**（基线已测；黑盒测试 241 项在 Python 网关上连续两次全过）；
 > **阶段 1 完成**（首包 p50 70.8 ms、RTF 0.18、10 分钟无爆音、HF 逐位对齐、盲听 A/B“听着差不多”，§2.8）；
 > **阶段 2 完成**（TTS 同时运行时 CER 2.08% = vLLM；端点→结果 p50 0.2 ms，不投机时 42–63 ms；TTS + ASR 同进程整卡 5.36 GB，§3.9）；
-> **阶段 3 完成**（C++ 网关单进程：黑盒 241 项在 C++ 上连续两次 240 过、1 跳过；30 轮 endpoint → 正式首音 p50 C1 1378.4 / C2 1334.4 ms，门槛为同日 Python 两次 p50 的均值 1538.3 ms（p95 因供应商 HTTP 429 重试比 Python 差，只记录、不设门槛）；正式首音 − 首个文本（网关自身间隔）p50 195.4 / 105.4 ms，门槛 289；整卡（含桌面约 450 MiB）ready 时 5364 MiB，Python 6567 MiB；drop_caches 后冷启动 56.9 s，同日 Python 418.3 s；120 轮显存 +7 MiB、RSS +5.4 MiB；backchannel 已删除；fork 改动已提交推送，master `b318622f6`，§4.10；以上都在验收二进制 `63d85dfb` 上测得；2026-12-20 01:28 用户自己加了 OpenCode Go 支持并重建为 `1eeb786d`，用户决定不为它补测、在使用中自然验证，§4.1、§4.7）。
+> **阶段 3 完成**（C++ 网关单进程：黑盒 241 项在 C++ 上连续两次 240 过、1 跳过；30 轮 endpoint → 正式首音 p50 C1 1378.4 / C2 1334.4 ms，门槛为同日 Python 两次 p50 的均值 1538.3 ms（p95 因供应商 HTTP 429 重试比 Python 差，只记录、不设门槛）；正式首音 − 首个文本（网关自身间隔）p50 195.4 / 105.4 ms，门槛 289；整卡（含桌面约 450 MiB）ready 时 5364 MiB，Python 6567 MiB；drop_caches 后冷启动 56.9 s，同日 Python 418.3 s；120 轮显存 +7 MiB、RSS +5.4 MiB；backchannel 已删除；fork 改动已提交推送，master `b318622f6`，§4.10；以上都在验收二进制 `63d85dfb` 上测得；2026-12-20 01:28 用户自己加了 OpenCode Go 支持并重建为 `1eeb786d`，用户决定不为它补测、在使用中自然验证，§4.1、§4.7）；
+> **阶段 4 完成**（本地 Qwen3-0.6B Q4_K_M 抢跑短语 `P` + 单路云端续写、删除早发投机流、`Pacer::push_pcm` 每 hop 前导静音裁剪至 40 ms，终版二进制 `3bf0f6da`，fork `b318622f6` 与 `fork-snap` 零改动，§5：黑盒冻结套件 `PREEMPT=0` 241 收集 / 240 过 / 1 跳过 ×2，`test_preempt.py` 21/21 ×2 + TSan 网关 0 报告；HF F32 CPU/GPU 50/50 逐位对齐；held-out 200 条 Q4_K_M 199/200 接收、0 违规；真实 OpenCode Go 50 条续写 49/50 连贯、0 工具复读；G-Q3 216.99 ms ≤ 450 ms、0/200 截断；同日 A/B 310 轮 0 失败 / 0 429 / 0 ERROR：首帧 p50 B1 44.0 / B2 40.8 / D 43.3 ms，感知首音 p50 83.6 / 80.6 / 83.1 ms（未命中 LRU 首次合成轮 196–330 ms），endpoint→首音 659.1 / 658.9 ms vs A 均值 1402.1 ms，每 hop 精确 1.00 流，120 轮显存 +6.0 MiB / RSS +9.41 MiB，`/readyz` `workers.preempt.vram_mb` = 638 MiB，整卡 ready 5936 MiB；G-L7 仅因 A1 时段云端 TTFT 异常偏快（407 ms vs 其余 ~1250 ms）字面未过，扣除云端漂移后网关净增量 +259.9 / +252.4 ms ≤ +350 ms，用户拍板 D12 通过）。
 > 日期：2026-12-18 起
 > 范围：`360W-PC-03`，WSL2 Ubuntu 26.04；所有测量只处理 PCM 和计时，不播放音频。
 > 原始数据：`var/bench/phase9/`（`var/` 不入库）。
@@ -219,6 +220,9 @@ RTX 3070；部署 env 文件 + 上表固定项（backchannel 关），LLM 为假
 - `/healthz.active` 内部字段（只冻结 null / 非空对象）；`/readyz` 的 `gpu.*`、租约名、worker URL、探测延迟。
 - 畸形帧、超大消息、ping 超时的关闭码（Python 1006/1009/1011）：只要求会话结束、槽释放；1007/1009 只在发了关闭帧时检查。`error.message` 文本。
 - 客户端帧的嵌套深度：C++ 网关对嵌套超过 1000 层的帧以 1007 关闭，Python 3.12 的 `json.loads` 接受到 9997 层（阶段 3 的 CHG，原因见 §4.7）。
+- **阶段 4 的协议/接口 CHG（2026-12-20 经 D2、D3、D5、D7、D10 批准，见 §5.7）**：
+  - `ECHOBRIDGE_PREEMPT=1` 时（CHG-1–8、12）：(1) 输出文本为 `P + dedup(cloud)`；(2) hop-0 上游末条 user 消息末尾附带续写提示 `（你已经说出了「P」，请从这句话后面直接接着说，不要重复。）`；(3) hop-0 历史 assistant 存 `P + released`（与 `text.done` 及实际播报一致，不含续写提示）；(4) 发出 P 后云端空回复以 `completed` 且 `text.done = P` 结束；(5) 发出 P 后云端失败时已发的 delta 为 P（不发 `text.done`、不入史）；(6) hop-0 工具调用前已发出 P 的文本与音频；(7) 云端请求在 `transcription.completed` 后约 `gen_ms`（实测 ~40 ms，上限 ≤ 265 ms，仍在冻结的 ≤ 0.3 s 内）才发出，不再早发；(8) 短回复多出约 0.9–1.9 s 的 P 音频；(12) `/readyz` 新增 `workers.preempt`（`{ok, state, model, load_s, load_error, vram_mb}`），抢跑模型加载失败时 `/readyz` 与 WS 握手均返回 503。
+  - `PREEMPT=0/1` 均生效（CHG-9–11、D10）：(9) 删除早发投机云端请求，`ECHOBRIDGE_LLM_SPECULATIVE` 不再被 C++ 读取；(10) 不可达 LLM 3 次尝试即失败（约 3 s，原 6 次约 6 s）；(11) `/metrics` 在 5 个核心指标后追加 4 组累计 counter（`echobridge_preempt_phrases_total`、`echobridge_preempt_dedup_total`、`echobridge_dead_air_spans_total`、`echobridge_llm_streams_total`）；(D10) `Pacer::push_pcm` 将每个 hop（含 greeting 与工具跳）开头低于 RMS 100 的前导静音裁至 40 ms（保留 2 帧）。
 - 全双工 VAD 调参（0.35/0.5 门限、300/800 ms pre-roll、短词并入）与网关在什么时刻打断（段尾或确认起音后）；短片段单独报 failed 还是并入下一段。
 - 工具：跳数上限及收尾方式；调用事件在本跳语音播完前还是后；超时那一跳在历史里丢弃还是整跳保留（都不许有孤立 tool_call_id）。
 - 提示词措辞：只冻结 `instructions + "\n\n" + 规则` 的布局、规则跨请求/会话一致、中性人设单行 ≤ 80 字。
@@ -1244,3 +1248,209 @@ VERIFY.md，平稳定义见 GATES §5）。
   RUNPATH 指向 `~/src/llama.cpp/build/bin`，不设 `LD_LIBRARY_PATH` 时会混用两处的库（`phase9_gateway.sh` 总会设）。
 - **EchoBridge 提交**（main）：`1b93997` 黑盒套件；`f671c69` C++ 引擎和阶段 9 脚本；`efe1eb2` 删除 backchannel（该提交上单元测试 132 过）；
   `52a027a` 用户的 OpenCode Go 改动（133 过）；本文单独一个提交。
+
+## 5. 阶段 4：本地抢跑短语 + 云端续写
+
+日期：2026-12-20（规划、转换、实现、评审、测试与同日 A/B 均在当日完成）。
+规格：`var/bench/phase9/phase4_plan.md` rev. 5、`var/bench/phase9/phase4_interfaces.md` rev. 5（契约优先于计划正文）。
+原始数据：`var/bench/phase9/p4_{s0,s1,s2,s3,s4,s4b,s5,s5b,s6a,s6b,s6c,s6chk,review,s7,s8,verify,verify_5b_8,ab,s11}/`（`var/` 不入库）。
+硬件与通用条件：同 §0，WSL2 Ubuntu 26.04、RTX 3070 8192 MiB（驱动 621.14）、全程仅用 Windows 侧 `nvidia-smi.exe`、所有 GPU 运行持 `flock ~/work/p3/gpu.lock`、4 个 EchoBridge systemd 单元与 Windows 任务计划均停用、所有测量不播放音频。
+
+### 5.1 架构、改动范围与二进制
+
+- **核心链路**（D1、D3、D4、D6）：ASR `final` 到达后，turn 线程在无 `Session::mu` 锁下同步调用进程内 `eb::Preempt::generate()`（`Qwen3-0.6B` Q4_K_M，greedy，第一个停顿标点或满 5 token 停，截止 200 ms，不新增线程，由 `Preempt::mu` 串行化）→ 经纯结构校验 `preempt_phrase()`（S0 清洗与逗号规范化、S1 非空、S2 ≤ 12 码点、S3 至少 2 个字母数字码点且非纯语气词，无业务词表）得到承接短语 `P` → 立即下发 `output_text.delta{P}` 并提交 `P` 到 TTS，同时发出**唯一一路**云端续写请求（末条 user 消息附加 `continuation_note(P)`）→ 云端流经流式 `PhraseDedup` 去掉开头复读的 `P` 与跟随标点后释放并送 TTS，不插入任何填充语（D4）。`P = ""` 时平滑回退为无抢跑直发云端。
+- **删除早发投机流**（D1）：删除 `Session::on_early_result`、`speculative_body`、`spec_llm_*`、hop-0 投机重试、`server.cpp` 的 `set_early_callback` 注册及 `config` 对 `ECHOBRIDGE_LLM_SPECULATIVE` 的读取；保留 ASR early pass 复用（`final_call_ms` p50 0.057 ms）。
+- **每 hop 前导静音裁剪**（D10）：`Pacer::push_pcm` 在每 hop 首个可听帧（20 ms 帧 RMS ≥ 100）之前用 2 帧环形缓存仅保留 40 ms 前导静音，统计 `HopStats::lead_trim_ms`；适用范围覆盖所有 hop（含问候语和工具跳），中段静音与接缝不裁。
+- **可观测性与健康检查**（D5、D7）：每轮结束由单一出口 `Session::record_preempt` 写结构化 `preempt` 日志行并递增 4 组 `/metrics` relaxed 原子 counter（`echobridge_preempt_phrases_total`、`echobridge_preempt_dedup_total`、`echobridge_dead_air_spans_total`、`echobridge_llm_streams_total`）；`PREEMPT=1` 时 `/readyz` 增加 `workers.preempt`，模型加载失败时 `/readyz` 与 WS 握手均返回 503；`ECHOBRIDGE_FAULT_INJECT` 新增测试专用值 `preempt_reject`。
+- **关键二进制与共享库**（`~/build/echobridge` 与 `~/backup/p4/bin`）：
+  - **终版 Phase 4（Arm B / C）**：`echobridge-server` **`3bf0f6da8ad2f8da10460165e8a8bc6dc44456e5`**，`echobridge-gateway-tool` **`c039e8985ea81de208e75f2d340b175b7568ba94`**（自评审修复后至 Step 7/8/10/11 全程未再改动）。
+  - **对照基线（Arm A，Step 0 备份）**：`~/backup/p4/bin/echobridge-server` **`1eeb786deb634712679fb31832108e479d3d7085`**（4/4 `SHA1SUMS` 起止校验通过）。
+  - **llama.cpp fork 与共享库**：`~/src/llama.cpp` 保持 `master` `b318622f6` 零改动；`feat/qsa-sparse-decode` 未触碰；`~/build/fork-snap/bin` 9/9 共享库从 Step 0 到 Step 11 逐字节未变（`libllama.so.1.1.0` `77732cc9`、`libggml-cuda.so.1.1.1` `282a0869`、`libmtmd.so.1.1.0` `5a0a9112` 等，完整表见 `p4_s0/sha1_fork_snap.txt`）。
+  - **未触碰目录**：`src/echobridge/**`、`deploy/**`、241 项冻结黑盒测试文件均 0 修改。
+
+### 5.2 模型转换、HF 逐位对齐（G-P）与引擎微基准
+
+**模型转换**（Step 1，`p4_s1/report.md`，CPU-only `CUDA_VISIBLE_DEVICES=""`，脚本 `scripts/qwen3_preempt_convert.sh`，源 HF 快照 `Qwen/Qwen3-0.6B` `c1899de2`，`llama-quantize` `0f147fcd`）：
+
+| 文件（`~/models/echobridge/`） | 字节数 | sha256（前 16 位） | 说明 |
+|---|---:|---|---|
+| `qwen3-0.6b-bf16.gguf` | 1 509 347 712 | `cbff2148cac4f475` | 量化源（198 BF16 + 113 F32） |
+| `qwen3-0.6b-f32.gguf` | 3 012 481 408 | `35e4ad2ea2c8de82` | 仅用于 HF 对齐（311 F32） |
+| `qwen3-0.6b-q4_k_m.gguf` | 484 220 288 | `79f7bb40b4236e8d` | 生产模型（169 Q4_K + 29 Q6_K + 113 F32，5.09 BPW） |
+
+- `output.weight` 与 `token_embd.weight` 单独写出（HF `tie_word_embeddings=true` 但 safetensors 含逐位相同的 `lm_head.weight`）：Q4_K_M 中 `token_embd` 留主机内存（Q4_K 83.46 MiB），`output.weight` 为 Q6_K（121.71 MiB），GPU 权重合计 **372.65 MiB**；14/28 层的 `attn_v`/`ffn_down` 为 Q6_K，与推导一致。
+- 上下文配置：`n_ctx=2048`、`n_batch=512`、`n_ubatch=512`、`n_seq_max=1`、**`n_outputs_max=1`**（`llama.h:385`，将计算缓冲从 ~306 MiB 压至 28.01 MiB）、FA 开、KV F16（224.00 MiB）；手工拼接 thinking-off 模板并含两次预热（最大 192-token 转写 + 常规长度）。
+
+**HF 逐位对齐 G-P**（Step 3，`p4_s3/report.md`，工具 `60c183ef`，N = 50 HF 行 + 1 `"hf": false` 含字面 `<|im_end|>` 行，参照 `scripts/qwen3_preempt_hf_ref.py` CPU fp32 eager，初始 §2.6 提示词，greedy + 生产停机规则）：
+
+| 路径 | P0 提示 ids | P0s（转写内特殊 token） | P1 首步 top-1（+近邻平局） | P2 逐 token（+近邻平局） | P3 文本 | 首步 logits max\|Δ\|（p50） | KL(HF‖run) 均值 / 最大 | 结论 |
+|---|---:|---:|---|---|---|---:|---:|---|
+| CPU F32 | **50/50** | **0** | **50 (+0)** | **50 (+0)** | **50/50** | 0.0379 (0.0147) | 4.13e-6 / 3.12e-5 | **PASS** |
+| GPU F32 | **50/50** | **0** | **50 (+0)** | **50 (+0)** | **50/50** | 0.0817 (0.0336) | 5.96e-5 / 2.60e-4 | **PASS** |
+| GPU Q4_K_M | 50/50 | 0 | 40 (+2) | 36 (+4) | 36/36 | 6.0778 (4.2433) | 0.312 / 2.52 | 仅记录 |
+| CPU Q4_K_M | 50/50 | 0 | 41 (+2) | 36 (+5) | 36/36 | 5.8076 (4.3314) | 0.285 / 1.60 | 仅记录 |
+
+- CPU Q4 vs GPU Q4 仅差量化噪声（top-1 49/51、KL 均值 0.044）；冻结提示词（Step 4）后独立复核另行验证了 P0 **400/400**（tuning 200 + held-out 200）与 HF 逐 id 一致（`p4_verify/p0_frozen_prompt.json`）。
+
+**引擎微基准与显存预检**（`--preempt-bench`，Q4_K_M GPU，每条件 200 次，10 ms 间隔，最近秩分位）：
+
+| 提示词版本 | 条件 | prefill p50 / p99 | `gen_ms` p50 / p95 / p99 / max | 取消延迟（flag→返回）p50 / max | `vram_mb` |
+|---|---|---:|---:|---:|---:|
+| Step 3（初始 §2.6，n_head 250） | 空闲 | 18.4 / 19.7 ms | 32.5 / 37.9 / 40.1 / 40.3 ms | 1.3 / 7.8 ms（decode）；6.8 / 12.7 ms（prefill） | 654 MiB（`nvidia-smi.exe` 600→1254，差 654） |
+| Step 3（初始 §2.6） | 并行 TTS | 24.3 / 39.8 ms | 65.2 / 86.9 / 91.3 / 98.4 ms | 12.1 / 36.3 ms | 636 MiB |
+| Step 3（初始 §2.6） | 并行 ASR | 22.1 / 29.5 ms | 44.5 / 54.7 / 65.7 / 73.5 ms | 5.3 / 27.2 ms | 636 MiB |
+| **Step 4（冻结 r2，n_head 300）** | **空闲** | 18.2 / 20.1 ms | **30.7 / 32.5 / 37.1 / 41.9 ms** | — | 654 MiB |
+| **Step 4（冻结 r2，n_head 300）** | **并行 TTS** | 26.4 / 34.4 ms | **65.8 / 75.9 / 76.8 / 77.9 ms** | — | 636 MiB |
+
+- 据冻结提示词结果：`kPreemptDeadlineMs = min(200, max(150, 3 × 76.8)) = 200 ms`（记：3×p99=230.4 触及 200 上限，尾部存在触发可能，但实测 max 仅 77.9 ms）；空闲 p95 32.5 ms ≤ 60 ms，故**不加 head reuse**（保持每次调用清 KV）。
+
+### 5.3 提示词调优、短语质量（G-Q1）与真实云端续写（G-Q2）
+
+**提示词调优与 G-Q1**（Step 4，`p4_s4/report.md`，工具 `c8469470`，调优集 `p4_quality/corpus.jsonl` 200 条、留出集 `p4_quality/heldout.jsonl` sha256 `bf22f581…` 200 条，规则 2–5 不变、无代码词表 D6）：
+
+- **调优轮次（tuning 200，Q4_K_M）**：
+  - r0（计划 §2.6 原文，n_head 250）：197/200 接收，39 条违规（数字 20、承诺 6、过去 5、结论 13、记忆 2、编造情绪「累了是吧，」112×）——0.6B 在「复述用户话」规则下守不住零违规红线。
+  - r1（n_head 299，改为仅承接不复述、4 句承接）：200/200 接收，2 条违规（数字 2、结论 1）。
+  - **r2 冻结**（sha256 `eb2437369f488a04…`，n_head 300 + 192 + n_tail 9 = **501 ≤ 512**，11 个例子全 ≤ 4 token；提问说「这个问题啊，」、其余说「我听到了，」）：200/200 接收，**0 违规**（Q4 与 F32 均 0 违规）；未用第 3 轮。
+- **G-Q1 留出集（held-out 200，Q4_K_M，冻结后执行）**：
+  - 接收 **199 / 200 = 99.5%**（最低类别 `request_command` 24/25 = 96%，≥ 85% 总线与 ≥ 80% 分线）；唯一回退为 `h_request_command_24`（英文 `I heard that.`，ASCII `.` 非停顿符、13 码点被 S2 拒收）。
+  - 违规：**数字 0**（含复述数字 0）、**承诺 0**、**过去 0**、**结论 0**（上限 ≤ 4）、**记忆类隐含记忆 0** → **G-Q1 PASS**（F32 同跑 200/200 接收、0 违规）。
+  - 短语分布：「我听到了，」172×、「这个问题啊，」27×（单调性经 **D11** 接受为已知问题）。
+
+**真实云端续写 G-Q2**（Step 4b，`p4_s4b/report.md`，2026-12-20 14:17–14:21，脚本 `scripts/p4_continuation_check.py`，经生产 C++ `--preempt-eval --emit-messages` + `--llm-check chat` + `--dedup-replay` 跑真实 OpenCode Go `deepseek-v4.1-flash`，thinking 关、max_tokens 400、temp 0.6，50 条按类分层抽取）：
+- 请求：50/50 首试 HTTP 200，0 次 429，0 停滞，全部复用热连接。
+- **G-Q2 结果**：人工按预先冻结的 `rubric.md` 判定 **49 / 50 连贯**（≥ 48 通过），工具 `--dedup-replay` 报告 **0 条 `doubled`** → **G-Q2 PASS**。
+- 唯一不连贯项 `#49`（`h_very_short_03`「对对。」）：云端回「嗯，我听到了，你说得对。」，因开头多了感叹词「嗯」导致前缀去重未命中（`miss_contains=true`），听感变成「我听到了，嗯，我听到了，你说得对。」（计划风险 R5）。
+- 去重触发率：**48 / 50 = 96.0%**（48 hit、2 miss；hold p50 28.6 / max 118.3 ms）。
+- **首次 C++ 测得 Go TTFT（n = 50 clean）**：p50 **1173.6 ms**、p90 **1773.4 ms**、max **4652.5 ms**（触发 R2 预警，导致 Step 5 覆盖预检停机并促成 D9）。
+
+### 5.4 短语 TTS、前导静音裁剪（D10）与 G-Q3
+
+- **Step 5 初测（`p4_s5/report.md`，未裁剪，`echobridge-tts-runaway` 200 次门控 + 400 次诊断合成，mingyue_v1）**：
+  - 截断率 1/200 = **0.5%** ≤ 1%（通过）；但未裁剪前导静音 p50 高达 **380.0 ms**，导致 `75.5 + 380.0 + 20 = 475.5 ms > 450 ms`（G-Q3 失败）；同时基于 Step 4b Go TTFT（p50 1173.6 ms）的覆盖预检预测 clean 轮 `wait_ok` 占比 **42.8%**（停机线 > 2%）。
+  - 诊断文本验证了 S3 必要性：「嗯嗯，」截断 10/100、Silero 有效语音仅 16%；「啊，」有效语音仅 3%。
+  - 按停机规则汇报用户后，形成 **D9**（clean `wait_ok` 属云端 TTFT 延迟，仅计数归因不设门槛）、**D10**（`Pacer::push_pcm` 裁剪每 hop 前导静音至 40 ms）与 **D11**（接受 2 句短语单调性）。
+- **Step 5b 复测（`p4_s5b/report.md`，实装 D10 裁剪，真实 `TtsWorker + Pacer` GPU 模式 `--speech-check phrase_audio`，600 次合成全部绕过 LRU，100 轮 × 2 门控 + 4 诊断）**：
+  - **G-Q3 rev. 5**：门控截断 **0 / 200 (0.0%)** ≤ 1%；`gen p50 (30.7) + p50(submit → 发出首个可听帧 186.29)` = **216.99 ms ≤ 450 ms**（`integrity_ok = true`）→ **G-Q3 PASS**。
+  - 门控 200 次分项：首帧 p50 158.0 / p90 263.1 ms，首可听帧 p50 186.3 / p90 302.8 ms，发出前导静音 p50 20.1 / p90 40.2 ms，裁掉静音 p50 320 / max 1060 ms，600/600 满足首可听帧索引 = 2 且 `bytes % 960 == 0`。
+  - 问候语 pin 回归：`--speech-check cache` ×3 首帧 0.39 / 0.86 / 0.44 ms（≤ 2 ms），裁剪 660 / 180 / 560 ms；CPU `trim` 11/11（含 300 轮性质测试）全部 0 差异。
+  - 覆盖预检（D9 仅记录；评审 SP-1 修正播放终点公式后）：预测 clean `wait_ok` 占比 **66.84%**（中心）/ **51.26%**（乐观）。
+
+### 5.5 集成检查、三路代码评审、黑盒测试（G-B1/G-B2）与 TSan
+
+- **Step 6 集成与交接扫参（`p4_s6chk/report.md`）**：
+  - FakeLLM 3 轮冒烟（`PREEMPT=1` 与 `PREEMPT=0`）及真实 Go 3 轮冒烟均 0 ERROR、G-M 精确相等、960 B 对齐、音文顺序无错。
+  - `scripts/p4_handoff_sweep.py`：计划原网格（198 轮，31.2 min）因 D10 裁剪 + P 命中 LRU 使 `est_audio_s` 高估真实 P 结束 1.26 s，全部落入晚区（offset +433..+1863 ms，198/198 均为 `wait_ok`，服务端与 bench 分类 0 分歧）；补跑偏移网格（`--offsets=-2150:-1150:100`，66 轮）覆盖早区：提前 ≥ 300 ms 的 **42/42 轮 0 洞**，边缘 6 洞全判 `gateway`，晚区 4 洞全判 `wait_ok`，服务端/bench 10/10 分类一致、G-M 相等。
+- **三路对抗代码评审与复测（`p4_review/report.md`）**：
+  - 分三路评审 turnflow/并发、speech/D10、protocol/bench，共修复 8 项缺陷/细节（`session.cpp` TF-1 `tts_failure` 工具取消状态、`preempt.cpp`/`server.cpp` TF-2、`session.cpp` TF-3/TF-4、`bench_gateway.py` PR-1 多 delta R7 模仿检测、`phase9_gateway.sh` PR-2、`p4_phrase_tts_check.py` SP-1/SP-2）；`speech.{h,cpp}`、`text.{h,cpp}`、`config.{h,cpp}` **0 缺陷**。
+  - 终版重建 `3bf0f6da` / `c039e898`：`-Wall -Wextra` 0 警告，洁净 `-Wshadow` 构建在 `engine/` 内 **0 警告**（12 条全在未改动的 fork 头文件）。复测全过：`phase9_gateway.sh selftest` **281 670 / 0**（33 组，含重生成的 `voices_cases.json` 与 `preempt_cases.json`）、`--json-check` pass、`--outcome-check` 426/0、`--speech-check` CPU 9 模式全过、`llm_client_check.py` 62/62、`test_bench_p4.py` 44/44 + PR-1、FakeLLM 冒烟及 TF-1 实测全过。
+- **黑盒测试（Step 7 `p4_s7/report.md` + Step 11 `p4_s11/report.md`，均在终版二进制 `3bf0f6da` 上完成，无重建）**：
+  - `tests/blackbox/harness.py` 仅加 1 个固定键 `"ECHOBRIDGE_PREEMPT": os.environ.get("ECHOBRIDGE_BB_PREEMPT", "0")`；新增 C++ 专用 `tests/blackbox/test_preempt.py`（21 项）；241 项冻结用例 0 修改。
+  - **G-B2 `test_preempt.py`**：第 1 遍 **21/21**（265.3 s，峰值 5926 MiB），第 2 遍 **21/21**（325.3 s，峰值 5954 MiB）→ **PASS**。
+  - **G-B1 冻结套件（`PREEMPT=0`）**：第 1 遍 **241 收集 / 240 通过 / 1 跳过（`test_skipped_ids`）/ 0 失败**（1286.9 s，峰值 5321 MiB），第 2 遍 **241 / 240 / 1 / 0**（1301.9 s，峰值 5319 MiB）→ **PASS**。
+  - **诊断运行（`ECHOBRIDGE_BB_PREEMPT=1`，D2 不计门槛）**：175 过 / 65 败 / 1 跳过（1327.5 s，峰值 5955 MiB）；29/29 进程均为 C++、**0 崩溃、0 ERROR、0 `check_protocol`/`check_invariants` 失败**；对照 `map_blackbox.md` 69 项预测，仅 1 项未在预测表内（`test_cancel_during_tool_wait`，属设计预期 R5：P 的 `audio.done`/`text.done` 在工具等待取消前即已发出），另有 5 项 R4 预测因 D10 裁剪反过。0 网关缺陷。
+- **TSan 并发检测（Step 8，`p4_s8/report.md`，`~/build/echobridge-tsan/echobridge-server` `f53cc6cd`，同源码无抑制）**：
+  - `test_preempt.py` **21/21 通过**（508.2 s，峰值 5952 MiB）。
+  - 10 份日志共 262 条原始报告逐条分类：**网关源码 `engine/src/**` 0 报告**（**PASS**）；其余均为已知第三方误报（`libggml-cpu` 176、`libmtmd` 59、`libggml-base` 17 为 `libgomp` OpenMP 屏障误报，`libnvdiagclt.so.1` 10 为 WSL NVIDIA 驱动线程泄漏 1/进程）。
+- **独立复核**：Step 0–5（`p4_verify/`）与 Step 5b–8（`p4_verify_5b_8/report.md`，14/14 全过）均完成全量重算核对。
+
+### 5.6 同日 A/B 延迟基准（Step 10，`p4_ab/`）
+
+**条件**（2026-12-20 21:34:08 – 22:43:35 +01:00，69 分钟连续跑完 7 组共 **310 轮**）：
+- Arm A：`~/backup/p4/bin/echobridge-server`（`1eeb786d`，含投机流）；Arm B：`3bf0f6da`（`PREEMPT=1`）；Arm C：`3bf0f6da`（`PREEMPT=0`）；全部走 `LD_LIBRARY_PATH=~/build/fork-snap/bin`（9/9 起止与 Step 0 一致）。
+- 云端：OpenCode Go 端点（布尔检查 `p4_ab/env_check.json`，不打印 URL/密钥），`deepseek-v4.1-flash`，thinking 关、max_tokens 400、temp 0.6；全部 7 组产物 `secret_token = 0`、`secret_llm_key = 0`、**0 次 HTTP 429**、**0 次失败**、**0 行 ERROR**、无需重发。
+- `scripts/bench_gateway.py`（`phase9-p4-s6c-1`），端口 18787，端点 500 ms，20 ms 实时帧，不播放；A1/A2/B1/B2/C 30 轮（4 条默认 WAV），B3 120 轮，D 40 轮（20 条从 `p4_quality/corpus.jsonl` 分层抽取并用 `echobridge-tts-bench` mingyue_v1 seed 42 合成的 WAV）；B1/B2/C 另加 `--voice-cancels 5`。
+- **G 校准**（在分析任何 B 数据前由 A1 + A2 计算并冻结，`p4_ab/calibrated_g.json`）：59 轮 completed hop-0 回复、753 段静默（≥ 20 ms）、p99 = 940.0 ms → **`G = 950.0 ms`**。
+
+**7 组运行汇总（G = 950.0 ms，单位 ms，除特别注明外为最近秩 p50）**：
+
+| 运行 | Arm | 起止 | 启动 / Ready | 整卡 VRAM 前 / ready+20s / 后 / 停 (MiB) | 轮数 | `hop0_audio` | 感知首音 p50 / med (max) | `ep→audio` | `hop0_text` | `release` | 云端 `first_content` | `gen` p95 | `gateway` | `wait_ok` | `runaway` | G-M |
+|---|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| A1 | A (`1eeb786d`) | 21:34–21:41 | 冷 / 51.50 s | 386 / 5300 / 5306 / 384 | 30/30 | 407.0 | 927.1 / 960.0 (1457.9) | 1024.7 | 220.1 | — | **407.0** | — | 3/30 (10.0%) | 0 | 0 | — |
+| B1 | B (`3bf0f6da`, P=1) | 21:41–21:49 | 冷 / 59.44 s | 384 / 5936 / 5944 / 384 | 30/30 | **44.0** | **83.6 / 84.2** (218.4) | **659.1** | 43.6 | 1296.8 | **1249.0** | **58.7** | 0/30 (0.0%) | 27/30 (90.0%) | 0 | true |
+| A2 | A (`1eeb786d`) | 21:49–21:56 | 热 / 5.72 s | 384 / 5297 / 5307 / 385 | 30/30 | 1180.6 | 1625.5 / 1625.5 (2164.0) | 1779.5 | 1040.6 | — | **1278.0** | — | 3/30 (10.0%) | 0 | 0 | — |
+| B2 | B (`3bf0f6da`, P=1) | 21:57–22:03 | 热 / 5.29 s | 390 / 5937 / 5951 / 387 | 30/30 | **40.8** | **80.6 / 81.4** (196.3) | **658.9** | 40.4 | 1324.3 | **1284.0** | **54.3** | 0/30 (0.0%) | 26/30 (86.7%) | 0 | true |
+| C | C (`3bf0f6da`, P=0) | 22:03–22:11 | 热 / 5.27 s | 387 / 5297 / 5309 / 387 | 30/30 | 1141.3 | 1241.7 / 1243.4 (2441.5) | 1721.3 | 842.8 | 842.5 | **851.0** | — | 4/30 (13.3%) | 0 | 0 | true |
+| B3 | B (`3bf0f6da`, P=1) | 22:11–22:36 | 热 / 5.38 s | 387 / 5933 / 5952 / 390 | 120/120 | **42.3** | **102.2 / 102.2** (330.1) | **658.9** | 41.9 | 1022.6 | **971.0** | 60.7 | 8/120 (6.7%) | 48/120 (40.0%) | 0 | true |
+| D | B (`3bf0f6da`, P=1) | 22:36–22:43 | 热 / 5.42 s | 390 / 5953 / 5953 / 393 | 40/40 | **43.3** | **83.1 / 83.1** (325.1) | **642.6** | 42.1 | 1379.2 | **1323.0** | 61.1 | 0/40 (0.0%) | 22/40 (55.0%) | 0 | true |
+
+- **冷启动、显存、RSS 与退出**：
+  - B1 冷启动 59.44 s（比 A1 51.50 s 多 7.94 s，符合机械盘冷读 484 MB 模型预期）；热启动 B2/B3/D 5.29–5.42 s（与 C 5.27 s、A2 5.72 s 持平）。
+  - `/readyz` 每模型 `vram_mb`：全部 B 运行 `preempt = 638 MiB`（≤ 750 MiB，**G-V PASS**）；服务整卡净占用均值 A 4915 MiB vs B 5549 MiB，整卡增量 **+634.2 MiB**（精确匹配 638 MiB）。
+  - SIGINT 退出：B1/B2/B3/D 346–1500 ms，rc 0，无 SIGKILL。
+- **LRU 命中与冷合成轮**：因 D11 仅 2 条短语，B1 29/30、B2 29/30、B3 119/120、D 37/40（D 产生 2 条不同短语、top share 95%）命中 8 槽 TTS LRU；所有**未命中 LRU 的首次/淘汰冷合成轮**感知首音同样全部远低于 450 ms（B1 t1 218.4、B2 t1 196.3、B3 t1 330.1、D t1 325.1 / t2 207.8 / t22 201.2 ms）。
+- **冷场归因（G = 950 ms）**：
+  - `runaway`：**0 / 220 (0.0%)**（≤ 1%）。
+  - `gateway`：A1 3/30、A2 3/30 → A 基准 **6/60 = 10.0%**（门槛 ≤ 15.0%）；B1 0/30、B2 0/30、D 0/40、B3 8/120 (6.67%)，合并 **8/220 = 3.64%**。B3 全部 8 条中，7 条为云端续写块间停顿（t6/26/37/57/65/93/102，`crosses_junction=false`，960–1220 ms），仅 **1 条**跨接缝（t86，`len=1286.6 ms`，R21：`release_ms=891.2 ms` 早于 P 结束 `939.2 ms` 48 ms，但云端凑齐首句直到 `submit_ms=1645.2 ms`）。
+  - `wait_ok`（D9 仅记录）：220 轮 clean 中 **123/220 = 55.9%**（B1 90.0%、B2 86.7%、B3 40.0%、D 55.0%），与 Step 5b 预测（51.3%–66.8%）一致。
+- **G-L7 根因与 D12 拍板**：
+  - 字面门槛 `mean(A1, A2) + 350 = (220.1 + 1040.6)/2 + 350 = 980.35 ms`，B1（1296.8）与 B2（1324.3）字面超出 +316.5 / +344.0 ms。
+  - **纯云端 TTFT 时段跃迁（0 网关缺陷）**：A1 全程 30 轮恰好落在 21:35–21:41 的极快窗口（服务端 `first_content` p50 **407.0 ms**，范围 313–738 ms），而 B1（1249.0）、A2（1278.0）、B2（1284.0）、D（1323.0）均在常规 ~1.25 s 档位。同档位直接比 B1 − A2 = **+256.2 ms**、B2 − A2 = **+283.7 ms**；扣除各自云端 `first_content` p50 后，A 净差均值为 −212.2 ms（早发投机提前量），B 净差为 +47.8 / +40.3 ms（即 `gen_ms` ~40 ms + `hold_ms` 0 ms），网关净增量 **+259.9 / +252.4 ms ≤ +350 ms**。用户按 **D12** 批准以净增量通过 G-L7 并如实记录字面未过。
+- **请求数、去重与工具跳**：B1/B2/B3/C/D 每 hop 精确 **1.00** 流（对比 A1/A2 各有 15 条被中止投机流）；220 轮 B 中精确复读漏放 `hop0_doubled` **0/220**，R7 模仿 **0/220**（去重率 B1 6.7%、B2 6.7%、B3 1.7%、D 15.0%）；Arm D 有 2 轮触发真实工具跳（t4、t24，`42/42 = 1.00` 流/hop）。
+- **G-L9 与 G-L10**：WAV 分层 ASR 均值 B − A：B1 **+0.38 ms**、B2 **−0.23 ms**（≤ +2.0 ms）；greeting 首音 1.4 / 0.8 ms；greeting 打断 5/5 max 0.9 / 0.9 ms、0 stale；语音打断 B1/B2 均 **5/5** max 1.0 / 1.1 ms、0 stale、**5/5 云端流 aborted**。B3 120 轮平稳（最后 300 s 中位数减首轮后 300 s 中位数，n 29/30）：VRAM 5941 → 5947（**+6.0 MiB**），VmRSS 1734.6 → 1744.0（**+9.41 MiB**），均 ≤ 50 MiB。
+
+### 5.7 决策（D1–D12）与与计划的偏差
+
+**用户决策（全部 2026-12-20 拍板）**：
+
+| 编号 | 决定 | 影响 |
+|---|---|---|
+| D1 | ASR final 后生成本地短语 P，再发单路带续写提示的云端请求；删除早发投机流（`LLM_SPECULATIVE` 不再读取） | 每 hop 1.00 流；省去投机中止流与重复请求 |
+| D2 | 黑盒 harness 固定键 `ECHOBRIDGE_PREEMPT=0`（`ECHOBRIDGE_BB_PREEMPT=1` 覆盖）；241 项冻结不改；新增 21 项 C++ `test_preempt.py`；全套开抢跑只作诊断不计门槛 | 保持双目标与冻结基线完整 |
+| D3 | P 同步下发文本与音频；`text.done` = 历史 = 实际播报（`P + released`）；云端空回复时以 `completed` 且 `text.done = P` 结束 | CHG-1–5 |
+| D4 | 不加任何填充语（「429是服务器问题 不是我们的」） | 无兜底音频，重试/慢首字静音如实归因 |
+| D5 | 每轮统计进服务端日志与 bench，同时在 `/metrics` 加 4 组累计 counter；大模型接上以听到时间为准、文本释放作为分量；冷场客户端按可听帧、服务端按帧洞 | CHG-11、G-M |
+| D6 | 校验器仅作结构约束（S0–S3），不设内容词表；内容由提示词约束（留待未来换更强抢跑模型提升） | G-Q1 靠提示词过关 |
+| D7 | 抢跑模型加载失败时 `/readyz` 与 WS 握手均返回 503 | CHG-12、`test_preempt` #20 |
+| D8 | 接受计划 §9 全部门槛 | — |
+| D9 | 云端 clean 慢首字（`wait_ok`）与 `wait_retried` 同属云端延迟：计数并附 `cloud_first_ms` 归因，不设门槛；`runaway` 与 `gateway` 保持门槛 | G-L4 (a) 改为仅记录 |
+| D10 | `Pacer::push_pcm` 将每 hop 前导静音裁至 40 ms（`kTrimAudibleRms=100`、`kLeadKeepFrames=2`），覆盖问候语与工具跳 | G-Q3 从 475.5 ms 降至 216.99 ms |
+| D11 | 接受当前 0.6B 冻结提示词的 2 句短语单调性作为已知问题 | 后续换模型再丰富短语 |
+| D12 | G-L7 接受按扣除云端 TTFT 漂移后的网关净增量通过（B1 +259.9 / B2 +252.4 ms ≤ +350 ms），文档如实记录字面未过与 A1 407 ms 窗口 | Step 10 验收通过 |
+
+**与原计划的偏差（全部已记录）**：
+- D4/D9/D10/D6/D12 引起的设计与口径修订已写入 `phase4_plan.md` rev. 5 与上表。
+- `preempt_phrase` 末尾统一规范化为中文逗号「，」（不含 ASCII `.`），且对 S0 第 3–4 步循环直至 `clean_for_tts(P) == P` 不动点。
+- Step 6 `p4_handoff_sweep.py` 原计划网格因 D10 + LRU 全部落在晚区（且耗时 31.2 min 略超 30 min），通过 CLI 偏移参数补跑 66 轮覆盖早区（未改源码）。
+- `heldout.jsonl` 在冻结提示词后实际共评估 3 次（Step 4 一次、Step 4b `--emit-messages` 一次、Step 0–5 独立复核一次），3 次非计时字段逐字节一致且从未基于留出集再调优。
+
+### 5.8 遗留问题、已知局限与复核披露
+
+- **短语单调性与 LRU 命中（D11）**：0.6B 为守住零违规红线冻结为 2 句固定承接（held-out 中「我听到了，」86%、「这个问题啊，」13.5%），导致 A/B 基准 B 组 92%–99% 轮次命中 8 槽 TTS LRU；未命中冷合成轮感知首音仍为 196–330 ms ≤ 450 ms。未来换更强本地模型时可放开短语多样性。
+- **接缝静默（无帧洞）**：D10 仅裁每 hop 开头，P 的尾静音 + 续写首块未裁前导静音在无帧洞时也会形成约 300–580 ms 静音（本次校准 G = 950 ms 下不触发，若将来 G 压低会落入 `gateway` 类）。
+- **黑盒 drvfs 写日志偶发卡顿**：`log_printf` 持有 `Session::mu` 时向 `/mnt/e/.../var/blackbox`（drvfs）做无缓冲 `fwrite`，在 198 轮 sweep 中 3 次造成 253–585 ms `post_ms` 抖动；生产/基准日志在 ext4（`~/work/p3/gw`）未出现（`post_ms` 39–46 ms）。
+- **Phase 5 显存缺口预警**：四模型同进程整卡稳态约 **5.94 GB**（比 Phase 3 +634 MiB），距 Phase 5 ≤ 4 GB 目标差 ~1.94 GB；除 Phase 3 已记杠杆外，抢跑模型自身在 Phase 5 可压 `n_ctx` 2048→512（约 −168 MiB）与 KV F16→Q8_0（约 −105 MiB）。
+- **Phase 5 代码清理候选项**：`Session::early_id_`（仅写不读）、`AsrStream::set_early_callback`、`LlmClient::start_chat(BodyFn)` 保留至 Phase 5 统一清理。
+- **独立复核与评审细节披露**（均不影响门槛结论，如实留档）：
+  1. 契约 §13 修订日志未补充记录 `preempt_phrase` S0 不动点循环及单字「一」由 S3 拒收（含「一」的 ≥2 码点短语仍接收）。
+  2. Step 4 `review_sheet.md` 文件 mtime 晚于首轮脚本准备时间（因增补 tie 细则，实际正文在首轮前已定稿）。
+  3. Step 4 G-Q1 计划要求双人评审，实施时无第二代理；随后由独立复核员对 held-out 全部 199 条接收短语全量重判，结论一致（0 违规）。
+  4. Step 4 r2 示例输入「行吧。」在未看留出集情况下恰好与 `h_very_short_05` 重合（剔除该条仍为 198/199、0 违规）。
+  5. G-Q2 / G-L6 的工具 `doubled` 判定（`N(text_done)` 以 `N(P)·N(P)` 开头）对感叹词隔开的复读（如 Step 4b #49「我听到了，嗯，我听到了，…」）存在盲区（R5，已知）。
+  6. Step 3 G-P 的 P1–P3 跑在初始 §2.6 提示词上；冻结提示词后已由独立复核验证 P0 400/400 逐 id 一致。
+  7. `p4_s5b/report.md:225` 误将 `first_pcm` p50 86.7 ms 归因于 0.25 ms 轮询，实为 `on_chunk` 回调内直接记录的 `last_first_chunk_ms`（评审 SP-3，历史报告未改，在此更正）。
+
+### 5.9 阶段 4 验收汇总
+
+| 门槛 | 要求 | 结果（终版二进制 `3bf0f6da`） | 结论 |
+|---|---|---|---|
+| **G-B1** 冻结黑盒 (`PREEMPT=0`) | 241 / 240 / 1 (`test_skipped_ids`) / 0，连续两次 | Run 1 (`p4_s7`) & Run 2 (`p4_s11`) 均为 241 / 240 / 1 / 0 | **通过** |
+| **G-B2** 抢跑黑盒 + TSan | `test_preempt.py` 21/21 ×2；TSan 网关 0 报告 | Run 1 & Run 2 均 21/21；TSan (`f53cc6cd`) 21/21，网关 0 报告 | **通过** |
+| **G-P** HF 对齐 | P0 50/50，F32 CPU/GPU P1–P3 50/50，P0s 0 | CPU/GPU F32 均 50/50（0 近邻平局），P0s 0，冻结提示词 P0 400/400 | **通过** |
+| **G-Q1** 短语质量 | held-out 200 Q4_K_M：0 数字/承诺/过去/记忆，≤ 2% 结论，≥ 85% 接收 | 199/200 (99.5%) 接收，0 违规 | **通过** |
+| **G-Q2** 云端续写 | 真实 Go 50 条：≥ 48/50 连贯，0 工具 `doubled` | 49/50 连贯，0 `doubled`（#49 R5 已解释） | **通过** |
+| **G-Q3** 短语 TTS (rev. 5) | 截断 ≤ 1%，`gen p50 + submit→首可听` ≤ 450 ms | 0/200 截断，30.7 + 186.29 = **216.99 ms** | **通过** |
+| **G-L1** 首帧 | B1, B2, D `hop0_first_audio_after_asr_ms` p50 ≤ 300 ms | B1 **44.0** / B2 **40.8** / D **43.3 ms** | **通过** |
+| **G-L2** 感知首音 | B1, B2, D `first_audible_after_asr_ms` p50 & median ≤ 450 ms | B1 **83.6/84.2** / B2 **80.6/81.4** / D **83.1/83.1 ms**（全冷合成轮 ≤ 330.1 ms） | **通过** |
+| **G-L3** 端点→首音 | B1, B2 p50 ≤ mean(A1, A2) = 1402.1 ms | B1 **659.1** / B2 **658.9 ms** | **通过** |
+| **G-L4** 冷场 (G=950 ms) | (b) `runaway` ≤ 1%；(c) `gateway` ≤ A (10.0%) + 5 pp；(a) `wait_ok` 仅记录 (D9) | `runaway` **0/220 (0%)**；`gateway` B 合并 **3.64%**（单组最高 B3 6.67%）；`wait_ok` 55.9% | **通过** |
+| **G-L5** 请求数 | 0 投机流，B1/B2 每 hop 1.00 流 | B1/B2/B3/C/D 全 **1.00** 流/hop，0 投机流 | **通过** |
+| **G-L6** 去重安全 | B1/B2/B3/D 精确复读漏放 0 | **0 / 220**（R7 模仿 0/220） | **通过** |
+| **G-L7** 接上文本时间 | B1/B2 `release_ms` p50 ≤ A `hop0_text` p50 + 350 ms | 字面受 A1 407 ms 窗口影响未过；扣除云端 TTFT 漂移净增量 **+259.9 / +252.4 ms ≤ +350 ms**（**D12 通过**） | **通过 (D12)** |
+| **G-L8** 本地生成 | B1/B2 `gen_ms` p95 ≤ 60 ms，超时 ≤ 1/30 | B1 **58.7** / B2 **54.3 ms**，0/220 超时 | **通过** |
+| **G-L9** 阶段 3 延续 + 语音打断 | ASR 分层 ≤ +2.0；greeting ≤ 300；两类打断 5/5 < 300 0 stale aborted；30/30 回复 | ASR +0.38/−0.23；greeting 1.4/0.8；打断 max 1.1 ms 0 stale 5/5 aborted；30/30 | **通过** |
+| **G-L10** 稳定性 | B3 120/120、0 ERROR、VRAM/RSS 漂移 ≤ 50 MiB | 120/120、0 ERROR、VRAM **+6.0 MiB**、RSS **+9.41 MiB** | **通过** |
+| **G-M** `/metrics` | B1/B2/B3/C/D 与日志精确一致 | 5/5 **true** | **通过** |
+| **G-V** 显存 | `workers.preempt.vram_mb` ≤ 750 MiB | **638 MiB**（整卡净增量 +634.2 MiB） | **通过** |
+
+**阶段 4 全部 18 项门槛在终版二进制 `3bf0f6da` 上通过（其中 G-L7 经 D12 确认），可进入阶段 5（显存优化 ≤ 4 GB、CUDA 流优先级、看门狗/生产切换与旧 Python 推理清理）。**
