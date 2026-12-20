@@ -88,6 +88,39 @@ async def test_warm_opens_the_pool_once():
     assert [path for path, _ in requests] == ["/v1/models"]
 
 
+async def test_opencode_go_keeps_one_session_id_for_warmup_and_chat():
+    settings = _settings(llm_url="https://opencode.ai/inference/go/openai/v1/chat/completions")
+    llm = DeepSeekLLM(settings, session_id="sess_0123456789ab")
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, text=SSE)
+
+    await llm._client.aclose()
+    llm._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        await llm.warm()
+        for _ in range(2):
+            deltas = [
+                delta
+                async for delta in llm.stream([{"role": "user", "content": "你好"}], [])
+            ]
+            assert "".join(delta.text for delta in deltas) == "你"
+    finally:
+        await llm.close()
+
+    assert [request.url.path for request in requests] == [
+        "/inference/go/v1/models",
+        "/inference/go/openai/v1/chat/completions",
+        "/inference/go/openai/v1/chat/completions",
+    ]
+    assert all(request.headers["x-opencode-session"] == "sess_0123456789ab" for request in requests)
+    assert all(request.headers["user-agent"].startswith("EchoBridge/") for request in requests)
+
+
 class _StallingStream(httpx.AsyncByteStream):
     """A 200 response body that goes silent, like a wedged upstream."""
 

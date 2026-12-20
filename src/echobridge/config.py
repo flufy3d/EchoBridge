@@ -202,7 +202,7 @@ class Settings:
     tts_api_key: str = "EMPTY"
 
     llm_backend: str = "mock"
-    llm_url: str = "https://opencode.ai/inference/openai/v1/chat/completions"
+    llm_url: str = "https://opencode.ai/inference/go/openai/v1/chat/completions"
     llm_model: str = "deepseek-v4.1-flash"
     llm_api_key: str = ""
     llm_max_tokens: int = 400
@@ -378,7 +378,7 @@ class Settings:
             llm_backend=os.environ.get("ECHOBRIDGE_LLM_BACKEND", "mock").strip().lower(),
             llm_url=os.environ.get(
                 "ECHOBRIDGE_LLM_URL",
-                "https://opencode.ai/inference/openai/v1/chat/completions",
+                "https://opencode.ai/inference/go/openai/v1/chat/completions",
             ),
             llm_model=os.environ.get("ECHOBRIDGE_LLM_MODEL", "deepseek-v4.1-flash").strip(),
             llm_api_key=os.environ.get("ECHOBRIDGE_LLM_API_KEY", "").strip(),

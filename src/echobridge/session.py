@@ -140,7 +140,9 @@ class Session:
             self._deepseek = llm
         else:
             self._deepseek = (
-                DeepSeekLLM(settings) if settings.llm_backend == "deepseek" else None
+                DeepSeekLLM(settings, session_id=self._session_id)
+                if settings.llm_backend == "deepseek"
+                else None
             )
         from .tts import make_tts
 

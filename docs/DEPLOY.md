@@ -129,7 +129,8 @@ ECHOBRIDGE_TTS_ENGINE_SUPERVISOR=1
 ECHOBRIDGE_TTS_ENGINE_PROBE_S=5
 ECHOBRIDGE_TTS_ENGINE_FAILURES=2
 ECHOBRIDGE_LLM_BACKEND=deepseek
-ECHOBRIDGE_LLM_API_KEY=<只放 env>
+ECHOBRIDGE_LLM_URL=https://opencode.ai/inference/go/openai/v1/chat/completions
+ECHOBRIDGE_LLM_API_KEY=<所属工作区已开通 OpenCode Go 的 Console API key>
 # 单会话瘦身：Stage 0 0.30 + Stage 1 0.18；旧值 0.40。
 ECHOBRIDGE_TTS_GPU_UTIL=0.30
 ECHOBRIDGE_TTS_VOICE_DIR=~/.cache/echobridge/voices/mingyue

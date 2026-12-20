@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 
+from . import __version__
 from .config import Settings
 from .llm import LLMDelta
 from .logging import get_logger
@@ -28,11 +30,27 @@ class FirstContentTimeout(TimeoutError):
     """The stream opened but produced nothing in time -- safe to retry."""
 
 
+def _uses_opencode_go(url: httpx.URL) -> bool:
+    return (
+        url.scheme == "https"
+        and url.host == "opencode.ai"
+        and url.port is None
+        and url.raw_path.startswith((b"/inference/go/", b"/zen/go/"))
+    )
+
+
 class DeepSeekLLM:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, session_id: str | None = None) -> None:
         if not settings.llm_api_key:
             raise ValueError("ECHOBRIDGE_LLM_API_KEY is required for llm_backend=deepseek")
         self._settings = settings
+        self._headers = {
+            "Authorization": f"Bearer {settings.llm_api_key}",
+            "User-Agent": "curl/8.0",
+        }
+        if _uses_opencode_go(httpx.URL(settings.llm_url)):
+            self._headers["User-Agent"] = f"EchoBridge/{__version__}"
+            self._headers["x-opencode-session"] = session_id or f"sess_{uuid.uuid4().hex[:12]}"
         # httpx's default keep-alive expiry is 5 s.  Conversation gaps are
         # usually longer, which forced a new TLS handshake (about 270 ms on
         # this link) before nearly every turn.
@@ -51,8 +69,10 @@ class DeepSeekLLM:
         self._warm_lock = asyncio.Lock()
         self._last_warm = 0.0
 
-    def _models_url(self) -> str:
-        url = self._settings.llm_url
+    @staticmethod
+    def _models_url(url: str) -> str:
+        if _uses_opencode_go(httpx.URL(url)):
+            return "https://opencode.ai/inference/go/v1/models"
         for suffix in ("/chat/completions", "/completions"):
             if url.endswith(suffix):
                 return url[: -len(suffix)] + "/models"
@@ -78,12 +98,8 @@ class DeepSeekLLM:
             started = time.perf_counter()
             try:
                 response = await self._client.get(
-                    self._models_url(),
-                    headers={
-                        "Authorization": f"Bearer {self._settings.llm_api_key}",
-                        # Cloudflare on opencode.ai rejects some library UAs.
-                        "User-Agent": "curl/8.0",
-                    },
+                    self._models_url(self._settings.llm_url),
+                    headers=self._headers,
                     timeout=3.0,
                 )
                 await response.aread()
@@ -117,11 +133,9 @@ class DeepSeekLLM:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         headers = {
-            "Authorization": f"Bearer {self._settings.llm_api_key}",
+            **self._headers,
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            # Cloudflare on opencode.ai rejects some library UAs.
-            "User-Agent": "curl/8.0",
         }
 
         started = time.perf_counter()
