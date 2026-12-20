@@ -839,6 +839,10 @@ class Gateway:
                 # Backchannel is being removed (Phase 9 stage 3); the frozen
                 # contract is "never emitted".
                 "ECHOBRIDGE_BACKCHANNEL_ENABLED": "0",
+                # Pre-emptive phrase (Phase 9 stage 4, D2): off for the 241 frozen
+                # tests; test_preempt.py overrides to 1, and ECHOBRIDGE_BB_PREEMPT=1
+                # runs the frozen suite diagnostically.
+                "ECHOBRIDGE_PREEMPT": os.environ.get("ECHOBRIDGE_BB_PREEMPT", "0"),
                 "ECHOBRIDGE_ENABLE_PROBE": "0",
                 "ECHOBRIDGE_LOG_LEVEL": "INFO",
                 "PYTHONUNBUFFERED": "1",
