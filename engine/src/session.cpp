@@ -1,0 +1,1669 @@
+// The device session and the device slot (phase 3 plan §2.3-2.4, §4.3.6, §4.4-4.10; port of
+// src/echobridge/session.py, manager.py and the event builders of protocol.py).  Threads, the lock
+// order and the stale-caller rule are in session.h.  Python citations are file:line of the Phase-0 tree.
+//
+// Blocking points, per thread (everything else here holds Session::mu only for bounded work):
+//   reader     ws.read() (≤ kReadTimeoutS per call, without Session::mu); AsrStream::final (without
+//              Session::mu); the turn-thread join in begin_turn and in shutdown (without Session::mu);
+//              ws.close() inside close()/close_transport() and a ws.send() to a peer that stopped reading
+//              (the two bounded "session is ending" cases, ≤ 5 s each, under Session::mu)
+//   turn       LlmStream::next (without Session::mu); Pacer::finish_hop (without Session::mu); the tool
+//              wait (tool_cv_.wait_until releases Session::mu); ws.send under Session::mu (≤ 5 s, as above)
+//   pacer      the sink's ws.send under Session::mu (≤ 5 s); never holds Pacer::mu while sending
+//   LlmStream  speculative_body takes Session::mu for bounded work, before the request mutex
+//   ASR worker on_early_result: leaf locks only (holder_mu, streams_mu), never blocks
+//   slot users DeviceSlot::acquire / close_active: the old session's close() under slot_mu (≤ 5 s)
+
+#include "session.h"
+
+#include "common.h"
+
+#include <cpp-httplib/httplib.h>
+
+#include <cstddef>
+#include <cstdio>
+#include <iterator>
+#include <system_error>
+#include <utility>
+
+namespace eb {
+
+namespace {
+
+constexpr const char * kTag = "session";
+// plan §4.4.3 CHG: Py sends "echobridge-mock" (protocol.py:137); the value is not frozen (PHASE9.md:213)
+constexpr const char * kBackend = "echobridge-cpp";
+constexpr const char * kToolUnavailable = "该工具不可用，请直接回答。";    // session.py:1495
+constexpr const char * kToolUnfinished = "工具调用未完成，请勿重复调用。";  // session.py:1419, 1488
+// FIX #6 (§4.8.6): at most 4 requests, the last with tool_choice "none" (Py: range(3), session.py:1341)
+constexpr int kMaxHops = 4;
+constexpr size_t kHistoryMax = 60;  // session.py:1673-1679
+
+using Clock = std::chrono::steady_clock;
+
+// review P3: run_hop waits for the next LLM item at most this long before it looks at Pacer::tts_failed
+// again, so a TTS failure during an LLM pause is seen at once (Python raises it at the failing clause,
+// session.py:1263, 1523) and the TTS_FAILURE_DRAIN_S bound starts there, not at the next item
+constexpr std::chrono::milliseconds kTtsFailurePoll{50};
+
+std::string dump_event(const Json & ev) {
+    // §4.4.4: raw UTF-8 like protocol.py:93-96 (ensure_ascii=False, compact); invalid bytes are replaced
+    // instead of throwing
+    return ev.dump(-1, ' ', false, Json::error_handler_t::replace);
+}
+
+// Python truthiness of a json.loads value: `x or default` (session.py:324, 791)
+bool py_bool(const Json & v) {
+    switch (v.type()) {
+        case Json::value_t::boolean: return v.get<bool>();
+        case Json::value_t::number_integer: return v.get<int64_t>() != 0;
+        case Json::value_t::number_unsigned: return v.get<uint64_t>() != 0;
+        case Json::value_t::number_float: return v.get<double>() != 0.0;
+        case Json::value_t::string: return !v.get_ref<const std::string &>().empty();
+        case Json::value_t::array:
+        case Json::value_t::object: return !v.empty();
+        default: return false;
+    }
+}
+
+const Json * member(const Json & obj, const char * key) {
+    if (!obj.is_object()) {
+        return nullptr;
+    }
+    auto it = obj.find(key);
+    return it == obj.end() ? nullptr : &*it;
+}
+
+// protocol.py:99-105 parse_event: a JSON object, else the frame is malformed (§4.4.1).  text.h
+// parse_frame: linear in the frame (review R2) and at most kFrameMaxDepth levels deep (review R1); a
+// deeper frame closes like any malformed one (Py: RecursionError past 9997 levels ends the session).
+bool parse_client_frame(const std::string & msg, Json & ev, const std::string & session_id) {
+    const FrameParse r = parse_frame(msg, ev);
+    if (r == FrameParse::TooDeep) {
+        EB_LOGW(kTag, "session %s frame nested deeper than %d levels (%zu bytes)", session_id.c_str(),
+                kFrameMaxDepth, msg.size());
+    }
+    return r == FrameParse::Ok && ev.is_object();
+}
+
+// protocol.py:208-210: every response-scoped event carries response_id and generation
+Json response_event(const char * type, const std::string & response_id, uint64_t gen) {
+    Json ev = Json::object();
+    ev["type"] = type;
+    ev["response_id"] = response_id;
+    ev["generation"] = gen;
+    return ev;
+}
+
+// protocol.py:247-253
+Json response_done_event(const std::string & response_id, uint64_t gen, const char * status, const char * reason = nullptr) {
+    Json ev = response_event("response.done", response_id, gen);
+    ev["status"] = status;
+    if (reason) {
+        ev["reason"] = reason;
+    }
+    return ev;
+}
+
+// protocol.py:275-279
+Json error_event(const char * message, const char * code) {
+    Json err = Json::object();
+    err["message"] = message;
+    err["code"] = code;
+    err["fatal"] = true;
+    Json ev = Json::object();
+    ev["type"] = "error";
+    ev["error"] = std::move(err);
+    return ev;
+}
+
+// protocol.py:188-205, without reason/retryable (the retry loop and asr_unavailable are dropped, §4.7.5)
+Json asr_failed_event(const std::string & item_id, const char * error) {
+    Json ev = Json::object();
+    ev["type"] = "conversation.item.input_audio_transcription.failed";
+    ev["item_id"] = item_id;
+    ev["error"] = error;
+    return ev;
+}
+
+// session.py:1443-1459: content null when empty; tool_calls entries without an "index" key
+// (test_context.py:476-557)
+Json assistant_entry(const std::string & text, const std::vector<ToolCall> & calls) {
+    Json e = Json::object();
+    e["role"] = "assistant";
+    if (text.empty()) {
+        e["content"] = nullptr;
+    } else {
+        e["content"] = text;
+    }
+    if (!calls.empty()) {
+        Json arr = Json::array();
+        for (const ToolCall & c : calls) {
+            Json fn = Json::object();
+            fn["name"] = c.name;
+            fn["arguments"] = c.arguments;
+            Json tc = Json::object();
+            tc["id"] = c.id;
+            tc["type"] = "function";
+            tc["function"] = std::move(fn);
+            arr.push_back(std::move(tc));
+        }
+        e["tool_calls"] = std::move(arr);
+    }
+    return e;
+}
+
+Json role_message(const char * role, const std::string & content) {
+    Json m = Json::object();
+    m["role"] = role;
+    m["content"] = content;
+    return m;
+}
+
+bool is_tool_message(const Json & e) {
+    const Json * role = member(e, "role");
+    return role && role->is_string() && role->get_ref<const std::string &>() == "tool";
+}
+
+// VadEvent::pcm is mono s16le; an odd trailing byte is not a sample (interfaces §11 item 3)
+const int16_t * pcm_samples(const std::string & pcm) {
+    return reinterpret_cast<const int16_t *>(pcm.data());
+}
+
+Clock::duration seconds_to_duration(double s) {
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s > 0 ? s : 0));
+}
+
+unsigned long long ull(uint64_t v) {
+    return (unsigned long long) v;
+}
+
+}  // namespace
+
+// =====================================================================================================
+// DeviceSlot (manager.py:18-57)
+// =====================================================================================================
+
+DeviceSlot::Acquire DeviceSlot::acquire(const std::shared_ptr<Session> & s) {
+    std::shared_ptr<Session> old_active, old_holder;  // dropped after the locks are released
+    {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        if (active_) {
+            if (active_->device_id() != s->device_id()) {
+                EB_LOGW(kTag, "rejecting second device %s (active=%s)", s->device_id().c_str(),
+                        active_->device_id().c_str());
+                return Acquire::Busy;
+            }
+            // manager.py:36-41.  The old session closes while it is still the holder, so its close()
+            // passes the holder check and cancels its AsrStream segment (retiring its token) before the new
+            // session can begin one (§2.4).
+            EB_LOGI(kTag, "device %s reconnected; superseding old session %s", s->device_id().c_str(),
+                    active_->session_id().c_str());
+            const auto t0 = Clock::now();
+            active_->close("superseded");
+            const double ms = ms_since(t0);
+            // the §2.4 worst case (a silent old peer while its reader is outside read()) is accepted and logged
+            if (ms > 1000) {
+                EB_LOGW(kTag, "supersede close of %s took %.0f ms", active_->session_id().c_str(), ms);
+            } else {
+                EB_LOGI(kTag, "supersede close of %s took %.1f ms", active_->session_id().c_str(), ms);
+            }
+        }
+        old_active = std::move(active_);
+        active_ = s;
+        std::lock_guard<std::mutex> hl(holder_mu_);
+        old_holder = std::move(holder_);
+        holder_ = s;
+    }
+    return Acquire::Acquired;
+}
+
+void DeviceSlot::release(const Session * s) {
+    std::shared_ptr<Session> old_active, old_holder;  // dropped after the locks are released
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    // manager.py:47-50: only if the slot still points at this session (a superseded one does not)
+    if (active_.get() == s) {
+        old_active = std::move(active_);
+    }
+    std::lock_guard<std::mutex> hl(holder_mu_);
+    if (holder_.get() == s) {
+        old_holder = std::move(holder_);
+    }
+}
+
+void DeviceSlot::close_active(const std::string & reason, int code) {
+    // §4.12 step 1; manager.py:52-57.  The slot keeps pointing at the session: its handler releases it.
+    std::lock_guard<std::mutex> lk(slot_mu_);
+    if (active_) {
+        active_->close(reason, code);
+    }
+}
+
+std::shared_ptr<Session> DeviceSlot::holder() const {
+    std::lock_guard<std::mutex> lk(holder_mu_);
+    return holder_;
+}
+
+bool DeviceSlot::is_holder(const Session * s) const {
+    std::lock_guard<std::mutex> lk(holder_mu_);
+    return s != nullptr && holder_.get() == s;
+}
+
+// =====================================================================================================
+// Session: construction
+// =====================================================================================================
+
+Session::Session(GatewayContext & gw, httplib::ws::WebSocket & ws, std::string device_id)
+    : gw_(gw), ws_(ws), session_id_(new_session_id()), device_id_(std::move(device_id)),
+      vad_(gw.silero, VadParams::from(gw.settings)),
+      pacer_(std::make_shared<Pacer>(make_sink())),
+      llm_(std::make_shared<LlmClient>(gw.settings, session_id_)) {
+    // session.py:96-99: the registry default until session.create names a voice
+    const VoiceRegistry::Resolved d = gw_.voices.resolve(std::nullopt);
+    if (d.spec) {
+        voice_ = d.spec->id;
+        voice_name_ = d.spec->name;
+    }
+}
+
+Session::~Session() {
+    // run()'s shutdown already stopped it; a session that acquire() refused never ran run()
+    pacer_->stop();
+    // Not reachable: run() joins the turn thread before it returns, and only run() starts one.  A joinable
+    // std::thread would otherwise terminate the process here.
+    if (turn_thread_.joinable()) {
+        turn_thread_.join();
+    }
+}
+
+std::shared_ptr<Session> Session::create(GatewayContext & gw, httplib::ws::WebSocket & ws, std::string device_id) {
+    return std::shared_ptr<Session>(new Session(gw, ws, std::move(device_id)));
+}
+
+PacerSink Session::make_sink() {
+    // pacer.py:25-123 through session.py:1631-1634: every frame goes through the envelope's generation
+    // check.  Capturing `this` is safe: ~Session and run()'s shutdown stop the pacer (joining its thread)
+    // before any member dies, and the pacer never calls the sink after stop().
+    PacerSink sink;
+    sink.started = [this](uint64_t gen) {
+        Json ev = response_event("response.output_audio.started", "resp_" + std::to_string(gen), gen);
+        Json fmt = Json::object();
+        fmt["type"] = "pcm_s16le";
+        fmt["rate"] = kTtsSampleRate;
+        ev["format"] = std::move(fmt);  // protocol.py:220-225
+        std::lock_guard<std::mutex> lk(mu_);
+        return send_gen_locked(std::move(ev), gen);
+    };
+    sink.frame = [this](uint64_t gen, const uint8_t * frame) {
+        Json ev = response_event("response.output_audio.delta", "resp_" + std::to_string(gen), gen);
+        ev["delta"] = b64_encode(frame, kFrameBytes);  // encoded before Session::mu is taken
+        std::lock_guard<std::mutex> lk(mu_);
+        return send_gen_locked(std::move(ev), gen);
+    };
+    sink.done = [this](uint64_t gen) {
+        Json ev = response_event("response.output_audio.done", "resp_" + std::to_string(gen), gen);
+        std::lock_guard<std::mutex> lk(mu_);
+        send_gen_locked(std::move(ev), gen);
+    };
+    return sink;
+}
+
+// =====================================================================================================
+// Envelope (session.py:1636-1660; §2.3, §4.4.4)
+// =====================================================================================================
+
+bool Session::send_locked(Json ev, const ResponseCtx * ctx, bool force) {
+    if (closed_ && !force) {
+        return false;
+    }
+    if (ctx && ctx->gen != gen_) {
+        return false;  // stale generation: dropped
+    }
+    ev["event_id"] = "event_" + std::to_string(++event_seq_);
+    const std::string text = dump_event(ev);
+    if (ws_.send(text)) {
+        return true;
+    }
+    // A failed write may have left part of a frame on the wire, so nothing more is sent and ws.close() is
+    // skipped: a peer that stopped reading holds Session::mu for one write timeout, once (R12).
+    EB_LOGI(kTag, "send failed session=%s", session_id_.c_str());
+    send_failed_ = true;
+    mark_closed_locked();
+    return false;
+}
+
+bool Session::send_gen_locked(Json ev, uint64_t gen) {
+    if (gen != gen_) {
+        return false;
+    }
+    // speech.h PacerSink (review S1): a sink call already in flight when abort(gen) ran under Session::mu
+    // is refused here, also on the paths that end a response without moving gen_.  Only the three sink
+    // lambdas call this; Pacer::live takes Pacer::mu (Session::mu -> Pacer::mu).
+    if (!pacer_ || !pacer_->live(gen)) {
+        return false;
+    }
+    return send_locked(std::move(ev), nullptr, false);
+}
+
+bool Session::send_terminal_locked(const std::shared_ptr<ResponseCtx> & ctx, Json ev) {
+    // bug 36: one terminal event per response.  Marked even when the generation check drops the send: a
+    // stale generation means a cancel already ended this response.
+    if (ctx->terminated) {
+        return false;
+    }
+    ctx->terminated = true;
+    return send_locked(std::move(ev), ctx.get(), false);
+}
+
+void Session::mark_closed_locked() {
+    closed_ = true;
+    closed_flag_.store(true);
+}
+
+// =====================================================================================================
+// close / shutdown (session.py:210-225, 1662-1671; §4.4.5-6 as amended by interfaces §6.6)
+// =====================================================================================================
+
+void Session::close(const std::string & reason, int code) {
+    std::lock_guard<std::mutex> lk(mu_);
+    close_locked(reason, code);
+}
+
+void Session::close_locked(const std::string & reason, int code) {
+    // Idempotent on the cleanup, not on closed_: a session that is closed only because a send failed
+    // still cancels its ASR segment and its TTS jobs when it is superseded or shut down.
+    if (cleaned_) {
+        return;
+    }
+    const auto t0 = Clock::now();
+    cleanup_locked();
+    if (!closed_) {
+        Json ev = Json::object();
+        ev["type"] = "session.closed";
+        ev["reason"] = reason;
+        send_locked(std::move(ev), nullptr, true);  // forced, last (protocol.py:167-168)
+    }
+    mark_closed_locked();
+    if (!send_failed_) {
+        // Close rule (§2.3): still under Session::mu, so the reader cannot return from its handler and
+        // destroy the WebSocket mid-close.  Waits for the peer's Close only while the reader is outside
+        // read(): ≤ 5 s for a silent peer, at once for a live one (httplib.cpp:19873-19905).
+        ws_.close(static_cast<httplib::ws::CloseStatus>(code), "bye");
+    }
+    EB_LOGI(kTag, "session closed id=%s reason=%s code=%d close_ms=%.1f", session_id_.c_str(), reason.c_str(),
+            code, ms_since(t0));
+}
+
+void Session::cleanup_locked() {
+    // close(): session.py:213-219; _shutdown: :1662-1669.  Never blocks: every call below only sets flags,
+    // wakes waiters or takes a lock that is never held while blocking.
+    discard_speculative_locked(true);
+    cancel_active_locked(false, true, "close");
+    streams_.close();  // refuses new starts, aborts the rest without the post-abort warm (§4.4.5 step 3)
+    vad_.reset();
+    cleaned_ = true;
+}
+
+void Session::close_transport(int code) {
+    // §4.4.1-2: a malformed frame closes the socket with no events (FIX #11: Py ended without a Close
+    // frame).  Its cleanup is shutdown step 1's.
+    std::lock_guard<std::mutex> lk(mu_);
+    EB_LOGI(kTag, "session %s malformed frame: close %d", session_id_.c_str(), code);
+    mark_closed_locked();
+    if (!send_failed_) {
+        ws_.close(static_cast<httplib::ws::CloseStatus>(code));
+    }
+}
+
+void Session::run() {
+    bool skip = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        skip = closed_;  // closed between acquire and here (shutdown raced the upgrade)
+    }
+    if (!skip) {
+        try {
+            read_loop();
+        } catch (const std::exception & e) {
+            EB_LOGE(kTag, "session %s reader failed: %s", session_id_.c_str(), e.what());
+        } catch (...) {
+            EB_LOGE(kTag, "session %s reader failed", session_id_.c_str());
+        }
+    }
+    try {
+        shutdown();
+    } catch (const std::exception & e) {
+        EB_LOGE(kTag, "session %s shutdown failed: %s", session_id_.c_str(), e.what());
+    }
+}
+
+void Session::shutdown() {
+    // Interfaces §6.6 steps 1-4, all before run() returns: after step 1 no close() can start a ws.close(),
+    // so the handler may destroy the WebSocket once this returns.
+    const auto t0 = Clock::now();
+    std::thread turn;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cleaned_) {
+            cleanup_locked();  // without events and without ws.close()
+        }
+        mark_closed_locked();
+        turn = std::move(turn_thread_);
+    }
+    // Step 2: quick, every place the turn thread blocks was woken by step 1's cancel, and a start_chat
+    // after streams_.close() returns nullptr (the turn then ends quietly).
+    if (turn.joinable()) {
+        turn.join();
+    }
+    pacer_->stop();
+    const double join_ms = ms_since(t0);
+    // Step 3: only the reader and the turn thread touch the engines, and both are done.
+    gw_.slot.release(this);
+    // Step 4: up to the 5 s connect + TLS handshake of a stream stuck in connect, or the name lookup before
+    // it (bounded by llm_process_init's resolver options, about 3 s; review R3) (llm.h).
+    streams_.close_and_join();
+    EB_LOGI(kTag, "session ended id=%s turn_join_ms=%.1f total_ms=%.1f", session_id_.c_str(), join_ms, ms_since(t0));
+}
+
+// =====================================================================================================
+// Reader
+// =====================================================================================================
+
+void Session::read_loop() {
+    // session.py:183-208, with the first frame validated before dispatch (FIX bug 41, §4.4.1)
+    std::string msg;
+    ws_.set_read_timeout(kFirstFrameTimeoutS);
+    httplib::ws::ReadResult r = ws_.read(msg);
+    if (r == httplib::ws::ReadResult::Timeout) {
+        EB_LOGW(kTag, "session %s timed out waiting for session.create", session_id_.c_str());
+        close("timeout");
+        return;
+    }
+    if (r == httplib::ws::ReadResult::Fail) {
+        EB_LOGI(kTag, "session %s receive loop ended before session.create", session_id_.c_str());
+        return;
+    }
+    if (r == httplib::ws::ReadResult::Binary) {
+        close_transport(1003);
+        return;
+    }
+    Json ev;
+    if (!parse_client_frame(msg, ev, session_id_)) {
+        close_transport(1007);
+        return;
+    }
+    const Json * type = member(ev, "type");
+    const std::string first_type = (type && type->is_string()) ? type->get<std::string>() : std::string();
+    if (first_type == "session.create") {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_session_create_locked(ev);
+    } else if (first_type == "session.close") {
+        close("client");
+        return;
+    } else {
+        std::lock_guard<std::mutex> lk(mu_);
+        send_locked(error_event("first event must be session.create", "protocol"), nullptr, true);
+        close_locked("protocol", 1000);
+        return;
+    }
+    if (closed()) {
+        return;
+    }
+    // Interfaces §6.6 / §12 F1: a finite timeout, looping on Timeout, so a dead peer's reader ends within
+    // kReadTimeoutS once this side has sent its Close from another thread (httplib.cpp:19813, 19822-19824).
+    ws_.set_read_timeout(kReadTimeoutS);
+    for (;;) {
+        r = ws_.read(msg);
+        if (r == httplib::ws::ReadResult::Timeout) {
+            continue;
+        }
+        if (r == httplib::ws::ReadResult::Fail) {
+            if (!closed()) {
+                EB_LOGI(kTag, "session %s receive loop ended (peer close %d)", session_id_.c_str(),
+                        (int) ws_.close_status());
+            }
+            return;
+        }
+        if (r == httplib::ws::ReadResult::Binary) {
+            close_transport(1003);
+            return;
+        }
+        if (!parse_client_frame(msg, ev, session_id_)) {
+            close_transport(1007);
+            return;
+        }
+        dispatch(ev);
+        if (closed()) {
+            return;
+        }
+    }
+}
+
+void Session::dispatch(const Json & ev) {
+    // session.py:234-251; protocol.py:20-26
+    const Json * type = member(ev, "type");
+    if (!type || !type->is_string()) {
+        return;
+    }
+    const std::string & t = type->get_ref<const std::string &>();
+    if (t == "session.create") {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_session_create_locked(ev);
+    } else if (t == "input_audio_buffer.append") {
+        on_audio(ev);
+    } else if (t == "speech_text_buffer.append") {
+        on_speech(ev, false);
+    } else if (t == "speech_text_buffer.commit") {
+        on_speech(ev, true);
+    } else if (t == "conversation.item.create") {
+        on_tool_results(ev);
+    } else if (t == "response.cancel") {
+        on_response_cancel(ev);
+    } else if (t == "session.close") {
+        close("client");
+    } else {
+        EB_LOGD(kTag, "unhandled upstream event %s", t.c_str());
+    }
+}
+
+void Session::on_session_create_locked(const Json & ev) {
+    // session.py:310-396
+    if (created_) {
+        EB_LOGD(kTag, "duplicate session.create ignored");
+        return;
+    }
+    const Json * session = member(ev, "session");
+    if (!session || !session->is_object()) {
+        send_locked(error_event("session.create missing session", "protocol"), nullptr, false);
+        close_locked("protocol", 1000);
+        return;
+    }
+    const Json * model = member(*session, "model");
+    model_ = (model && py_bool(*model)) ? py_str(*model) : "unknown";
+
+    // instructions byte-exact if a string; any other shape becomes the neutral prompt (session.py:325-337)
+    std::string instructions;
+    const Json * ins = member(*session, "instructions");
+    if (ins && ins->is_string()) {
+        instructions = ins->get<std::string>();
+    } else if (ins && !ins->is_null()) {
+        EB_LOGW(kTag, "session instructions has unexpected type=%s; using neutral", ins->type_name());
+    }
+    // §4.1.4: the persona only as chars, bytes and sha256[:8] (session.py:338-345)
+    const TextFingerprint fp = instructions_fingerprint(instructions);
+    EB_LOGI(kTag, "session instructions chars=%zu bytes=%zu sha256=%s empty=%d", fp.chars, fp.bytes,
+            fp.sha256_8.c_str(), py_strip(instructions).empty() ? 1 : 0);
+    system_prompt_ = build_system_prompt(instructions);
+
+    // session.py:347-356: a non-null non-string voice goes through Python str()
+    std::optional<std::string> raw_voice;
+    const Json * audio = member(*session, "audio");
+    const Json * output = audio ? member(*audio, "output") : nullptr;
+    const Json * voice = output ? member(*output, "voice") : nullptr;
+    if (voice && !voice->is_null()) {
+        raw_voice = voice->is_string() ? voice->get<std::string>() : py_str(*voice);
+    }
+    const VoiceRegistry::Resolved rv = gw_.voices.resolve(raw_voice);
+    if (rv.spec) {
+        voice_ = rv.spec->id;
+        voice_name_ = rv.spec->name;
+    }
+    voice_fallback_ = rv.fallback;
+
+    const Json * tools = member(*session, "tools");
+    const size_t n_volc = (tools && tools->is_array()) ? tools->size() : 0;
+    tools_openai_ = convert_tools(tools ? *tools : Json::array());
+    tool_names_ = available_tool_names(tools_openai_);
+    if (std::optional<AsrOverride> o = asr_override_from(ev, *session)) {
+        session_hotwords_ = o->hotwords;
+        session_context_ = o->context;
+    }
+    full_duplex_ = gw_.settings.full_duplex || full_duplex_requested(ev, *session);
+
+    created_ = true;
+    created_flag_.store(true);
+    vad_.reset();
+    Json payload = Json::object();  // protocol.py:113-132
+    payload["id"] = session_id_;
+    payload["model"] = model_;
+    payload["backend"] = kBackend;
+    if (rv.spec) {
+        payload["voice"] = voice_;
+        payload["voice_name"] = voice_name_;
+        payload["voice_fallback"] = voice_fallback_;
+    }
+    Json created = Json::object();
+    created["type"] = "session.created";
+    created["session"] = payload;
+    Json updated = Json::object();
+    updated["type"] = "session.updated";
+    updated["session"] = std::move(payload);
+    send_locked(std::move(created), nullptr, false);
+    send_locked(std::move(updated), nullptr, false);
+    // session.py:381: the LLM prewarm; no TTS warm, every voice's greeting is pinned before ready (§4.9.3)
+    start_warm_locked();
+    EB_LOGI(kTag, "session created id=%s device=%s model=%s voice=%s voice_name=%s fallback=%d tools=%zu "
+            "filtered=%zu full_duplex=%d", session_id_.c_str(), device_id_.c_str(), model_.c_str(), voice_.c_str(),
+            voice_name_.c_str(), voice_fallback_ ? 1 : 0, tools_openai_.size(),
+            n_volc > tools_openai_.size() ? n_volc - tools_openai_.size() : 0, full_duplex_ ? 1 : 0);
+}
+
+void Session::start_warm_locked() {
+    // session.py:958-967.  A try-lock warm: skipped by the stream itself when a request holds the client.
+    if (!gw_.settings.llm_prewarm || closed_) {
+        return;
+    }
+    try {
+        streams_.start_warm(llm_, shared_from_this());
+    } catch (const std::exception & e) {
+        EB_LOGW(kTag, "llm warm not started: %s", e.what());
+    }
+}
+
+void Session::on_audio(const Json & ev) {
+    // session.py:541-565.  The payload is decoded before Session::mu is taken (pure).
+    const std::string b64 = extract_audio_b64(ev);
+    if (b64.empty()) {
+        return;
+    }
+    std::string pcm;
+    if (!b64_decode_lenient(b64, pcm) || pcm.empty()) {
+        return;  // silent drop (test_audio_asr.py:345-391)
+    }
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!created_ || closed_) {
+        return;
+    }
+    if (active_ && !full_duplex_) {
+        return;  // half duplex: the device sends zero frames while TTS plays (KEEP #13)
+    }
+    vad_.set_playback(active_ != nullptr);
+    std::vector<VadEvent> events = vad_.push(pcm);
+    for (VadEvent & e : events) {
+        on_vad_event(lk, e);
+        if (closed_) {
+            return;
+        }
+    }
+    // §4.7.2: the open segment's PCM so far (AsrStream copies only when a partial starts)
+    if (vad_.active() && engine_ok_locked()) {
+        const std::string & seg = vad_.segment();
+        gw_.asr_stream->audio(pcm_samples(seg), seg.size() / 2);
+    }
+}
+
+void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
+    switch (ev.kind) {
+        case VadEvent::Kind::Started: {
+            // session.py:568-577: warm the LLM socket while the user talks; transcription.started only
+            // when no response is active (in full duplex during a response it is withheld for good)
+            start_warm_locked();
+            if (!active_) {
+                Json s = Json::object();
+                s["type"] = "conversation.item.input_audio_transcription.started";
+                s["item_id"] = ev.item_id;
+                send_locked(std::move(s), nullptr, false);
+            }
+            early_id_ = 0;
+            if (engine_ok_locked()) {
+                AsrRequest req;  // §4.7.1: tie_margin stays −1 (= AsrParams 0.25)
+                req.language = gw_.settings.asr_language;
+                req.context = asr_context();
+                req.max_new_tokens = gw_.settings.asr_max_new_tokens;
+                asr_segment_ = gw_.asr_stream->begin(req);
+            }
+            break;
+        }
+        case VadEvent::Kind::Early: {
+            // session.py:803-820: a new early drops the previous speculation first
+            discard_speculative_locked(false);
+            if (ev.pcm.empty()) {
+                break;
+            }
+            if (engine_ok_locked()) {
+                early_id_ = gw_.asr_stream->early(pcm_samples(ev.pcm), ev.pcm.size() / 2);
+            }
+            break;
+        }
+        case VadEvent::Kind::Resume: {
+            // session.py:582-583 -> :892-899; the aborted stream may send the post-abort warm (§4.7.4)
+            if (engine_ok_locked()) {
+                gw_.asr_stream->resume();
+            }
+            discard_speculative_locked(false);
+            break;
+        }
+        case VadEvent::Kind::Final:
+            on_vad_final(lk, ev);
+            break;
+    }
+}
+
+void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
+    // session.py:584-745; plan §4.7.5
+    const bool app_canceled = !active_ && barge_in_ctx_;
+    const std::string barge_id = active_ ? active_->response_id : barge_in_ctx_ ? barge_in_ctx_->response_id : "-";
+    barge_in_ctx_.reset();
+
+    // Step 1: too short.  No cancel of a full-duplex answer.
+    if (ev.pcm.empty() || ev.speech_ms < gw_.settings.vad_min_speech_ms) {
+        EB_LOGI(kTag, "vad segment too short item=%s speech_ms=%d bytes=%zu", ev.item_id.c_str(), ev.speech_ms,
+                ev.pcm.size());
+        discard_speculative_locked(true);
+        send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        return;
+    }
+    // Step 2: gateway barge-in (only full duplex feeds the VAD during a response).  Kept even when the ASR
+    // then rejects the segment (KEEP, §4.7.5 step 2).
+    bool barge = false;
+    if (active_) {
+        cancel_active_locked(true, !full_duplex_, "barge_in");
+        barge = true;
+    }
+    // Step 3: clear early_id_ first, so an early callback that trails this final starts nothing.
+    early_id_ = 0;
+    if (!engine_ok_locked()) {
+        discard_speculative_locked(false);
+        return;
+    }
+    const uint64_t token = asr_segment_;
+    const std::string pcm = std::move(ev.pcm);
+    AsrResult res;
+    const auto t0 = Clock::now();
+    lk.unlock();
+    // Blocking, without Session::mu.  The token makes a final of a segment that a supersede's cancel()
+    // retired return cancelled at once (session.h "Stale callers").
+    const bool ok = gw_.asr_stream->final(pcm_samples(pcm), pcm.size() / 2, res, token);
+    const AsrStreamStats ast = gw_.asr_stream->stats();
+    lk.lock();
+    const double asr_ms = ms_since(t0);
+    // R19: one INFO line per final() call, whatever its outcome; no transcript text.  The stats are the
+    // segment's (asr_stream.h AsrStreamStats): final_call_ms = final() call -> return, early_lead_ms =
+    // speculative pass end -> final() call when reused (< 0: final() waited), n_tie_reruns over the
+    // segment's speculative and final passes, final_tie_rerun = the returned pass was re-run.
+    EB_LOGI(kTag, "asr final item=%s ok=%d cancelled=%d speech_ms=%d final_call_ms=%.3f final_reused_early=%d "
+            "early_lead_ms=%.1f n_tie_reruns=%d final_tie_rerun=%d n_early=%d stats_valid=%d wall_ms=%.3f",
+            ev.item_id.c_str(), ok ? 1 : 0, res.cancelled ? 1 : 0, ev.speech_ms, ast.final_call_ms,
+            ast.final_reused_early ? 1 : 0, ast.early_lead_ms, ast.n_tie_reruns,
+            ast.final_stats.tie_rerun ? 1 : 0, ast.n_early, ast.final_done ? 1 : 0, asr_ms);
+    if (closed_ || !gw_.slot.is_holder(this)) {
+        discard_speculative_locked(false);
+        return;
+    }
+    if (!ok) {
+        discard_speculative_locked(false);
+        if (res.cancelled) {
+            return;  // a tap, close or supersede cancelled it and already aborted the speculation
+        }
+        EB_LOGW(kTag, "asr failed item=%s bytes=%zu", ev.item_id.c_str(), pcm.size());
+        send_locked(asr_failed_event(ev.item_id, "asr_error"), nullptr, false);
+        return;
+    }
+    // Step 4: the empty / unspeakable (FIX bug 13) / hotword-echo filter (asr.py:59-91, KEEP #7)
+    const std::string text = py_strip(fault_text(res.text));
+    if (text.empty() || !has_speakable(text)) {
+        discard_speculative_locked(false);
+        send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        return;
+    }
+    if (is_hotword_echo(text, hotwords())) {
+        EB_LOGW(kTag, "discarding ASR hotword echo item=%s chars=%zu", ev.item_id.c_str(), cp_len(text));
+        discard_speculative_locked(false);
+        send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        return;
+    }
+    // Adoption (session.py:865-883), decided before `completed` as Py does: exact text, and not failed
+    // before producing anything.
+    std::shared_ptr<LlmStream> adopted;
+    if (spec_llm_ && spec_llm_text_ == text && !spec_llm_->failed_before_content()) {
+        adopted = std::move(spec_llm_);
+        EB_LOGI(kTag, "speculative llm reused chars=%zu produced=%d", cp_len(text), adopted->produced() ? 1 : 0);
+    } else if (spec_llm_) {
+        spec_llm_->abort();
+    }
+    spec_llm_.reset();
+    spec_llm_text_.clear();
+    EB_LOGI(kTag, "asr completed item=%s chars=%zu speech_ms=%d wall_ms=%.1f", ev.item_id.c_str(), cp_len(text),
+            ev.speech_ms, asr_ms);
+    Json done = Json::object();  // protocol.py:179-185
+    done["type"] = "conversation.item.input_audio_transcription.completed";
+    done["item_id"] = ev.item_id;
+    done["transcript"] = text;
+    done["language"] = res.language.empty() ? "zh" : res.language;
+    send_locked(std::move(done), nullptr, false);
+    if (barge || app_canceled) {
+        EB_LOGI(kTag, "barge_in response=%s speech_ms=%d asr_ms=%.1f reset_vad=%d app_canceled=%d", barge_id.c_str(),
+                ev.speech_ms, asr_ms, barge && !full_duplex_ ? 1 : 0, app_canceled ? 1 : 0);
+    }
+
+    // Step 6: a stop phrase ends with response.done{stopped} as that response's only event; never the
+    // LLM, never history.  FIX #8: also after a gateway barge-in (Py returned at session.py:705-713).
+    if (is_stop_command(text)) {
+        if (adopted) {
+            adopted->abort();
+        }
+        EB_LOGI(kTag, "stop command item=%s chars=%zu", ev.item_id.c_str(), cp_len(text));
+        std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
+        if (!ctx) {
+            return;
+        }
+        send_terminal_locked(ctx, response_done_event(ctx->response_id, ctx->gen, "stopped"));
+        finish_response_locked(ctx);
+        return;
+    }
+    // Step 7: the turn (session.py:985-1005)
+    std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
+    if (!ctx) {
+        if (adopted) {
+            adopted->abort();
+        }
+        return;
+    }
+    ctx->llm = adopted;
+    append_history_locked(role_message("user", text));
+    start_turn_thread_locked(ctx, std::move(adopted), std::string());
+}
+
+void Session::on_speech(const Json & ev, bool commit) {
+    // session.py:790-801
+    const Json * sid = member(ev, "speech_id");
+    const std::string speech_id = (sid && py_bool(*sid)) ? py_str(*sid) : std::string("default");
+    const std::string text = extract_text(ev);
+    std::unique_lock<std::mutex> lk(mu_);
+    if (closed_) {
+        return;
+    }
+    if (!commit) {
+        speech_buffers_[speech_id] += text;
+        return;
+    }
+    std::string buffered;
+    auto it = speech_buffers_.find(speech_id);
+    if (it != speech_buffers_.end()) {
+        buffered = std::move(it->second);
+        speech_buffers_.erase(it);
+    }
+    std::string merged = py_strip(buffered + text);
+    if (merged.empty()) {
+        return;
+    }
+    // begin_turn cancels an active response with canceled + VAD reset, even in full duplex (session.py:799-800)
+    std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
+    if (!ctx) {
+        return;
+    }
+    ctx->greeting = true;
+    start_turn_thread_locked(ctx, nullptr, std::move(merged));
+}
+
+void Session::on_tool_results(const Json & ev) {
+    // session.py:975-979; protocol.py:287-316.  Unknown, late and duplicate ids are ignored.
+    std::vector<ToolResult> results = extract_tool_results(ev);
+    std::lock_guard<std::mutex> lk(mu_);
+    bool any = false;
+    for (ToolResult & r : results) {
+        auto it = pending_tools_.find(r.call_id);
+        if (it != pending_tools_.end() && !it->second) {
+            it->second = std::move(r.text);
+            any = true;
+        }
+    }
+    if (any) {
+        tool_cv_.notify_all();
+    }
+}
+
+void Session::on_response_cancel(const Json & ev) {
+    // session.py:253-290; plan §4.10.1
+    std::lock_guard<std::mutex> lk(mu_);
+    const Json * raw_reason = member(ev, "reason");
+    const std::string reason = (raw_reason && raw_reason->is_string()) ? py_strip(raw_reason->get<std::string>()) : "";
+    const Json * requested = member(ev, "response_id");
+    if (requested && requested->is_string() && !requested->get_ref<const std::string &>().empty() && active_ &&
+        requested->get_ref<const std::string &>() != active_->response_id) {
+        // a late cancel for an old response must not kill the new one, tap handling included
+        EB_LOGD(kTag, "ignoring stale response.cancel active=%s", active_->response_id.c_str());
+        return;
+    }
+    // The app's RMS barge-in keeps the segment that started before the cancel; old apps send no reason
+    const bool preserve = reason == "barge_in" || (reason.empty() && vad_.active());
+    std::shared_ptr<ResponseCtx> old = cancel_active_locked(true, !preserve, reason.empty() ? "client" : reason.c_str());
+    if (preserve && old) {
+        barge_in_ctx_ = old;
+    }
+    if (reason == "tap") {
+        // explicit abandonment, even while idle (test_tap_cancel_while_idle_abandons_open_utterance)
+        discard_speculative_locked(true);
+        vad_.reset();
+        barge_in_ctx_.reset();
+    }
+}
+
+std::shared_ptr<Session::ResponseCtx> Session::begin_turn(std::unique_lock<std::mutex> & lk) {
+    // §4.10.5 (session.py:985-1005, 1103-1112): reader only; Session::mu held on entry and on return.
+    if (active_) {
+        cancel_active_locked(true, true, "new_turn");
+    }
+    std::thread old = std::move(turn_thread_);
+    const uint64_t seq = begin_seq_;
+    lk.unlock();
+    // The old turn thread has seen its cancel (or finished); it never joins an LlmStream, so this is quick.
+    if (old.joinable()) {
+        old.join();
+    }
+    streams_.reap();
+    lk.lock();
+    if (closed_ || begin_seq_ != seq) {
+        return nullptr;
+    }
+    return new_response_locked();
+}
+
+std::shared_ptr<Session::ResponseCtx> Session::new_response_locked() {
+    // session.py:1103-1112 field for field
+    ++begin_seq_;
+    ++gen_;
+    auto ctx = std::make_shared<ResponseCtx>();
+    ctx->gen = gen_;
+    ctx->response_id = "resp_" + std::to_string(gen_);
+    active_ = ctx;
+    barge_in_ctx_.reset();
+    if (!full_duplex_) {
+        reset_vad_locked();  // _reset_vad_at_response_boundary (session.py:1091-1101)
+    }
+    return ctx;
+}
+
+void Session::start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::shared_ptr<LlmStream> adopted,
+                                       std::string greeting_text) {
+    try {
+        if (ctx->greeting) {
+            turn_thread_ = std::thread(&Session::greeting_main, this, ctx, std::move(greeting_text));
+        } else {
+            turn_thread_ = std::thread(&Session::turn_main, this, ctx, std::move(adopted));
+        }
+    } catch (const std::system_error & e) {
+        EB_LOGE(kTag, "turn thread not started response=%s: %s", ctx->response_id.c_str(), e.what());
+        if (ctx->llm) {
+            ctx->llm->abort();
+            ctx->llm.reset();
+        }
+        send_terminal_locked(ctx, response_done_event(ctx->response_id, ctx->gen, "failed",
+                                                      ctx->greeting ? "tts_error" : "llm_error"));
+        finish_response_locked(ctx);
+    }
+}
+
+// =====================================================================================================
+// Response state (session.py:1550-1625; plan §2.3, §4.10.2-3)
+// =====================================================================================================
+
+std::shared_ptr<Session::ResponseCtx> Session::cancel_active_locked(bool send_canceled, bool reset_vad, const char * reason) {
+    // No join: the turn thread is woken (each place it blocks waits on something one of these wakes) and
+    // joined lazily by the next begin_turn or by shutdown.  Nothing here blocks.
+    std::shared_ptr<ResponseCtx> old = active_;
+    if (!old) {
+        return nullptr;  // idempotent: no second canceled, the VAD left alone (KEEP bug 42)
+    }
+    if (old->llm) {
+        old->llm->abort();  // the adopted or hop stream; post-abort warm allowed (§4.8.4)
+        old->llm.reset();
+    }
+    if (reset_vad) {
+        discard_speculative_locked(true);
+    }
+    ++gen_;
+    active_.reset();
+    old->cancel.store(true);
+    pacer_->abort(old->gen);
+    if (tool_wait_.ctx == old) {
+        // FIX #1 (§4.8.9): answered calls keep their result, the rest get the placeholder
+        write_tool_messages_locked(tool_wait_.calls, kToolUnfinished);
+        close_tool_wait_locked();
+    }
+    tool_cv_.notify_all();
+    if (reset_vad) {
+        vad_.reset();
+    }
+    EB_LOGI(kTag, "response canceled response=%s reason=%s reset_vad=%d", old->response_id.c_str(), reason,
+            reset_vad ? 1 : 0);
+    if (send_canceled && !old->terminated && !closed_) {
+        old->terminated = true;
+        send_locked(response_event("response.canceled", old->response_id, old->gen), nullptr, true);
+    }
+    return old;
+}
+
+void Session::finish_response_locked(const std::shared_ptr<ResponseCtx> & ctx) {
+    if (!ctx || active_ != ctx) {
+        return;
+    }
+    pacer_->abort(ctx->gen);
+    active_.reset();
+    if (tool_wait_.ctx == ctx) {
+        close_tool_wait_locked();
+    }
+    // half duplex only, so full-duplex speech that outlasts the answer becomes a turn
+    if (!full_duplex_) {
+        reset_vad_locked();
+    }
+}
+
+void Session::discard_speculative_locked(bool cancel_asr) {
+    // session.py:885-899.  Clearing early_id_ makes a late early callback start nothing (§4.7.3).
+    early_id_ = 0;
+    if (spec_llm_) {
+        spec_llm_->abort();
+        spec_llm_.reset();
+    }
+    spec_llm_text_.clear();
+    // §2.4: holder only (not "open": close's cleanup runs it on a session whose send already failed)
+    if (cancel_asr && gw_.asr_stream && gw_.slot.is_holder(this)) {
+        gw_.asr_stream->cancel();
+    }
+}
+
+void Session::reset_vad_locked() {
+    // §4.6.4: a reset that drops an open segment also cancels its ASR segment and speculation
+    const bool had_segment = vad_.active();
+    vad_.reset();
+    if (had_segment) {
+        discard_speculative_locked(true);
+    }
+}
+
+bool Session::engine_ok_locked() const {
+    return !closed_ && gw_.asr_stream && gw_.slot.is_holder(this);
+}
+
+bool Session::is_current_locked(const std::shared_ptr<ResponseCtx> & ctx) const {
+    return !closed_ && ctx && active_ == ctx && ctx->gen == gen_;
+}
+
+void Session::submit_locked(const std::shared_ptr<ResponseCtx> & ctx, std::vector<std::string> & chunks) {
+    // §2.4: only the slot holder submits.  The aliasing pointer keeps the ctx alive inside queued jobs.
+    if (chunks.empty() || closed_ || !gw_.tts || !gw_.slot.is_holder(this)) {
+        return;
+    }
+    std::shared_ptr<const std::atomic<bool>> cancel(ctx, &ctx->cancel);
+    for (std::string & c : chunks) {
+        gw_.tts->submit(pacer_, ctx->gen, cancel, voice_, std::move(c));
+    }
+}
+
+void Session::append_history_locked(Json entry) {
+    // session.py:1673-1679, after every append (CHG §4.8.10: Py skips it after the final assistant append)
+    history_.push_back(std::move(entry));
+    if (history_.size() <= kHistoryMax) {
+        return;
+    }
+    Json kept = Json::array();
+    for (size_t i = history_.size() - kHistoryMax; i < history_.size(); ++i) {
+        kept.push_back(std::move(history_[i]));
+    }
+    size_t lead = 0;
+    while (lead < kept.size() && is_tool_message(kept[lead])) {
+        ++lead;
+    }
+    if (lead) {
+        kept.erase(kept.begin(), kept.begin() + (std::ptrdiff_t) lead);
+    }
+    history_ = std::move(kept);
+}
+
+void Session::write_tool_messages_locked(const std::vector<ToolCall> & calls, const char * missing_text) {
+    // One tool message per call, in model order (session.py:1213-1229, 1466-1477): a declared call gets its
+    // result or `missing_text`; an undeclared one gets kToolUnavailable (FIX #2)
+    for (const ToolCall & c : calls) {
+        std::string content;
+        if (tool_names_.count(c.name)) {
+            auto it = pending_tools_.find(c.id);
+            content = (it != pending_tools_.end() && it->second) ? *it->second : std::string(missing_text);
+        } else {
+            content = kToolUnavailable;
+        }
+        Json m = Json::object();
+        m["role"] = "tool";
+        m["tool_call_id"] = c.id;
+        m["name"] = c.name;
+        m["content"] = std::move(content);
+        append_history_locked(std::move(m));
+    }
+}
+
+void Session::close_tool_wait_locked() {
+    tool_wait_ = ToolWait{};
+    pending_tools_.clear();
+}
+
+Json Session::llm_messages_locked() const {
+    // session.py:1507-1511: exactly one system message, built once at session.create
+    Json m = Json::array();
+    m.push_back(role_message("system", system_prompt_));
+    for (const Json & e : history_) {
+        m.push_back(e);
+    }
+    return m;
+}
+
+std::string Session::asr_context() const {
+    return session_context_ ? *session_context_ : gw_.settings.asr_context();
+}
+
+const std::vector<std::string> & Session::hotwords() const {
+    return session_hotwords_ ? *session_hotwords_ : gw_.settings.asr_hotwords;
+}
+
+std::string Session::fault_text(const std::string & text) const {
+    // §3.4 (test only): the text of every early and final ASR result, before the session's filters
+    switch (gw_.settings.fault_inject) {
+        case FaultInject::AsrEmpty:
+            return std::string();
+        case FaultInject::AsrEcho: {
+            // the stub echoes the prompt it was sent (test_audio_asr.py:783-792)
+            const std::string ctx = py_strip(asr_context());
+            return ctx.empty() ? std::string() : ctx + "。";
+        }
+        default:
+            return text;
+    }
+}
+
+// =====================================================================================================
+// Turn thread (session.py:1114-1441; plan §4.8, §4.9.6)
+// =====================================================================================================
+
+LlmItem Session::HopStream::next(std::optional<Clock::time_point> until) {
+    LlmItem it = s->next(until);
+    if (it.terminal()) {
+        terminal = true;
+    }
+    return it;
+}
+
+void Session::HopStream::abort_if_running() {
+    if (s && !terminal) {
+        s->abort();
+    }
+}
+
+void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::shared_ptr<LlmStream> adopted) {
+    // session.py:1329-1441 (_run_deepseek_turn).  Blocks only in LlmStream::next, Pacer::finish_hop and the
+    // tool wait, each woken by cancel_active.
+    HopStream hs;
+    try {
+        for (int hop = 0; hop < kMaxHops; ++hop) {
+            const bool tools_allowed = hop < kMaxHops - 1;
+            const bool from_spec = hop == 0 && adopted != nullptr;
+            if (from_spec) {
+                hs = HopStream{std::move(adopted), false};
+            } else {
+                hs = HopStream{start_hop_chat(cur, tools_allowed), false};
+                if (!hs.s) {
+                    break;  // cancelled, or the session is ending: no request, no event
+                }
+            }
+            if (run_hop(cur, hs, from_spec, tools_allowed) != HopEnd::Next) {
+                break;
+            }
+        }
+    } catch (const std::exception & e) {
+        EB_LOGE(kTag, "turn failed response=%s: %s", cur->response_id.c_str(), e.what());
+        std::lock_guard<std::mutex> lk(mu_);
+        if (is_current_locked(cur)) {
+            pacer_->abort(cur->gen);
+            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
+        }
+    } catch (...) {
+        EB_LOGE(kTag, "turn failed response=%s", cur->response_id.c_str());
+        std::lock_guard<std::mutex> lk(mu_);
+        if (is_current_locked(cur)) {
+            pacer_->abort(cur->gen);
+            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
+        }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    hs.abort_if_running();
+    if (adopted) {
+        adopted->abort();  // the turn ended before hop 0 took it
+    }
+    cur->llm.reset();
+    finish_response_locked(cur);
+}
+
+std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, bool tools_allowed) {
+    Json messages;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!is_current_locked(cur)) {
+            return nullptr;
+        }
+        messages = llm_messages_locked();
+    }
+    // Serialized without Session::mu; tools_openai_ is immutable after session.create
+    std::string body = chat_body(gw_.settings, messages, tools_openai_, tools_allowed ? "auto" : "none");
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!is_current_locked(cur)) {
+        return nullptr;
+    }
+    std::shared_ptr<LlmStream> s = streams_.start_chat(llm_, std::move(body), shared_from_this());
+    cur->llm = s;  // null after streams_.close(): the session is ending
+    return s;
+}
+
+Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool from_spec, bool tools_allowed) {
+    // One hop of session.py:1341-1392 through _stream_speech (:1242-1302)
+    std::string full;
+    std::vector<ToolCall> calls;
+    TtsChunker chunker;  // per hop, so first_chunk restarts (§4.9.1)
+    bool retried = false;
+    const auto t0 = Clock::now();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!is_current_locked(cur)) {
+            return HopEnd::Stop;
+        }
+        pacer_->begin_hop(cur->gen);
+    }
+    for (;;) {
+        LlmItem it = hs.next(Clock::now() + kTtsFailurePoll);
+        if (it.type == LlmItem::Type::Timeout) {
+            // review P3: the pacer stopped the audio at the failed clause; the turn must not wait for the
+            // LLM's next item (a pause, tool-call arguments, a stall up to LLM_TOTAL_TIMEOUT_S) to see it
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!is_current_locked(cur)) {
+                return HopEnd::Stop;
+            }
+            if (pacer_->tts_failed(cur->gen)) {
+                lk.unlock();
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed);
+                return HopEnd::Stop;
+            }
+            continue;
+        }
+        if (it.type == LlmItem::Type::Text) {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!is_current_locked(cur)) {
+                return HopEnd::Stop;
+            }
+            full += it.text;
+            if (pacer_->tts_failed(cur->gen)) {
+                lk.unlock();
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed);
+                return HopEnd::Stop;
+            }
+            // deltas go out as they arrive (§0 Speech out), verbatim (test_response.py:409-424)
+            Json d = response_event("response.output_text.delta", cur->response_id, cur->gen);
+            d["delta"] = it.text;
+            if (!send_locked(std::move(d), cur.get(), false)) {
+                return HopEnd::Stop;
+            }
+            std::vector<std::string> chunks = chunker.push(it.text);
+            submit_locked(cur, chunks);
+            continue;
+        }
+        if (it.type == LlmItem::Type::Failed) {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!is_current_locked(cur)) {
+                return HopEnd::Stop;
+            }
+            if (from_spec && !retried && full.empty() && !hs.s->produced()) {
+                // session.py:1350-1363: the pre-started request failed before producing anything
+                retried = true;
+                EB_LOGW(kTag, "speculative llm produced nothing (%s), retrying response=%s", it.error.c_str(),
+                        cur->response_id.c_str());
+                lk.unlock();
+                hs = HopStream{start_hop_chat(cur, tools_allowed), false};
+                if (!hs.s) {
+                    return HopEnd::Stop;
+                }
+                continue;
+            }
+            if (pacer_->tts_failed(cur->gen)) {
+                // review P2: a clause failed in TTS before the LLM failed.  Python raises TtsUnavailableError
+                // at that clause (session.py:1263) and its drain swallows the LLM error (:1324-1326), so the
+                // turn ends as a TTS failure: text.done, history, failed/tts_unavailable.  hs is terminal,
+                // so tts_failure does not drain.
+                lk.unlock();
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed);
+                return HopEnd::Stop;
+            }
+            // §4.8.11 (session.py:1428-1436): queued audio cut with no audio.done (KEEP bug 57), no text.done
+            EB_LOGW(kTag, "llm failed response=%s error=%s", cur->response_id.c_str(), it.error.c_str());
+            pacer_->abort(cur->gen);
+            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
+            return HopEnd::Stop;
+        }
+        if (it.type == LlmItem::Type::ToolCalls && tools_allowed) {
+            calls = std::move(it.calls);
+        }
+        break;  // End, or ToolCalls (ignored on the last hop: not relayed, not in history, §4.8.6)
+    }
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!is_current_locked(cur)) {
+            return HopEnd::Stop;
+        }
+        if (pacer_->tts_failed(cur->gen)) {
+            lk.unlock();
+            tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed);
+            return HopEnd::Stop;
+        }
+        std::vector<std::string> tail = chunker.flush();  // split_for_tts on the rest (session.py:1272-1274)
+        submit_locked(cur, tail);
+    }
+    HopStats st;
+    const HopResult hr = pacer_->finish_hop(cur->gen, &st);
+    EB_LOGI(kTag, "hop done response=%s result=%d frames=%d underruns=%d first_frame_ms=%.1f hop_ms=%.1f chars=%zu "
+            "calls=%zu", cur->response_id.c_str(), (int) hr, st.frames, st.underruns, st.first_frame_ms, ms_since(t0),
+            cp_len(full), calls.size());
+    if (hr == HopResult::TtsFailed) {
+        tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed);
+        return HopEnd::Stop;
+    }
+    if (hr != HopResult::Done) {
+        return HopEnd::Stop;  // Aborted (a cancel) or SendFailed (stale or closed): nothing more for this id
+    }
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!is_current_locked(cur)) {
+        return HopEnd::Stop;
+    }
+    if (!full.empty()) {
+        Json td = response_event("response.output_text.done", cur->response_id, cur->gen);
+        td["text"] = full;
+        if (!send_locked(std::move(td), cur.get(), false)) {
+            return HopEnd::Stop;
+        }
+    }
+    if (!calls.empty()) {
+        // session.py:1378-1384, 1498-1505
+        append_history_locked(assistant_entry(full, calls));
+        const ToolRound r = tool_round_locked(lk, cur, calls);
+        if (r != ToolRound::Answered && r != ToolRound::NoneUsable) {
+            return HopEnd::Stop;
+        }
+        send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "tool_calls"));
+        std::shared_ptr<ResponseCtx> next = next_hop_locked(cur);
+        if (!next) {
+            return HopEnd::Stop;
+        }
+        cur = std::move(next);
+        return HopEnd::Next;
+    }
+    // session.py:1386-1391: whitespace-only text counts as text
+    if (!full.empty()) {
+        append_history_locked(assistant_entry(full, {}));
+        send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "completed"));
+    } else {
+        send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "empty"));
+    }
+    return HopEnd::Stop;
+}
+
+void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
+                          std::vector<ToolCall> calls, bool tools_allowed) {
+    // §4.8.12: session.py:1279-1302 (stop the audio first), :1304-1327 (drain), :1395-1427 (history, tools)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        pacer_->abort(cur->gen);
+    }
+    EB_LOGW(kTag, "tts unavailable response=%s", cur->response_id.c_str());
+    const double drain_s = gw_.settings.tts_failure_drain_s;
+    if (hs.s && !hs.terminal && drain_s > 0) {
+        // the text and calls still queued behind the failed clause, without emitting them
+        const Clock::time_point until = Clock::now() + seconds_to_duration(drain_s);
+        for (;;) {
+            LlmItem it = hs.next(until);
+            if (it.type == LlmItem::Type::Text) {
+                full += it.text;
+                continue;
+            }
+            if (it.type == LlmItem::Type::ToolCalls) {
+                calls = std::move(it.calls);
+            } else if (it.type == LlmItem::Type::Timeout) {
+                EB_LOGI(kTag, "tts failure drain timeout response=%s", cur->response_id.c_str());
+            }
+            break;
+        }
+    }
+    hs.abort_if_running();
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cur->cancel.load()) {
+        // review P1/F1 (§4.8.10 "interrupted replies never written"): a cancel during the drain (client,
+        // tap, barge-in, new turn, close) cancels Python's task, and _drain_source re-raises
+        // CancelledError (session.py:1322-1323, 1393) before the handler that writes history (:1395-1422)
+        // runs: no text.done, no assistant entry, no tool placeholders.  cancel_active_locked, the only
+        // setter of the flag, already sent response.canceled.  A ctx that is only no longer current (a
+        // failed send closed the session, no cancel) still runs Python's handler below.
+        EB_LOGI(kTag, "tts failure of a canceled response=%s: nothing written", cur->response_id.c_str());
+        return;
+    }
+    if (!full.empty()) {
+        Json td = response_event("response.output_text.done", cur->response_id, cur->gen);
+        td["text"] = full;
+        send_locked(std::move(td), cur.get(), false);
+    }
+    if (!tools_allowed) {
+        calls.clear();
+    }
+    // a failed turn does not disappear from history (session.py:1404-1411)
+    const std::string text = py_strip(full);
+    if (!text.empty() || !calls.empty()) {
+        append_history_locked(assistant_entry(text, calls));
+    }
+    if (!calls.empty()) {
+        if (is_current_locked(cur)) {
+            tool_round_locked(lk, cur, calls);  // the tool runs, no next hop (session.py:1412-1415)
+        } else {
+            write_tool_messages_locked(calls, kToolUnfinished);  // session.py:1416-1422
+        }
+    }
+    if (is_current_locked(cur)) {
+        send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_unavailable"));
+    }
+}
+
+Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk, const std::shared_ptr<ResponseCtx> & cur,
+                                              const std::vector<ToolCall> & calls) {
+    // session.py:1184-1229 (_run_tools) and :1479-1496 (_finish_tool_calls); plan §4.8.6-9.  The assistant
+    // entry is already in history.
+    std::vector<const ToolCall *> usable;
+    std::string dropped;
+    for (const ToolCall & c : calls) {
+        if (tool_names_.count(c.name)) {
+            usable.push_back(&c);
+        } else {
+            dropped += (dropped.empty() ? "" : ",") + c.name;
+        }
+    }
+    if (!dropped.empty()) {
+        EB_LOGI(kTag, "dropping unavailable tools: %s", dropped.c_str());
+    }
+    if (usable.empty()) {
+        write_tool_messages_locked(calls, kToolUnfinished);  // every call is undeclared: all unavailable
+        return ToolRound::NoneUsable;
+    }
+    tool_wait_.ctx = cur;
+    tool_wait_.calls = calls;
+    pending_tools_.clear();
+    Json items = Json::array();
+    for (const ToolCall * c : usable) {
+        pending_tools_[c->id] = std::nullopt;
+        Json i = Json::object();  // protocol.py:236-244
+        i["call_id"] = c->id;
+        i["name"] = c->name;
+        i["arguments"] = c->arguments;
+        items.push_back(std::move(i));
+    }
+    Json fc = response_event("response.function_call_arguments.done", cur->response_id, cur->gen);
+    fc["items"] = std::move(items);
+    if (!send_locked(std::move(fc), cur.get(), false)) {
+        // session.py:1196-1197, 1483-1491: keep the tool-call chain valid for the next request
+        write_tool_messages_locked(calls, kToolUnfinished);
+        close_tool_wait_locked();
+        return ToolRound::SendFailed;
+    }
+    auto answered = [this] {
+        for (const auto & kv : pending_tools_) {
+            if (!kv.second) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const Clock::time_point deadline = Clock::now() + seconds_to_duration(gw_.settings.tool_timeout_s);
+    for (;;) {
+        if (tool_wait_.ctx != cur) {
+            return ToolRound::Cancelled;  // cancel_active wrote the tool messages (§4.8.9)
+        }
+        if (answered()) {
+            break;
+        }
+        if (!is_current_locked(cur)) {
+            // closed by a failed send, without a cancel of this response
+            write_tool_messages_locked(calls, kToolUnfinished);
+            close_tool_wait_locked();
+            return ToolRound::Cancelled;
+        }
+        if (tool_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+            if (tool_wait_.ctx != cur) {
+                return ToolRound::Cancelled;
+            }
+            if (answered()) {
+                break;
+            }
+            // §4.8.8 (session.py:1199-1211): cancel-like, no response.done and no next hop; answered calls
+            // keep their result (FIX bug 27)
+            EB_LOGW(kTag, "tool timeout response=%s calls=%zu", cur->response_id.c_str(), usable.size());
+            write_tool_messages_locked(calls, kToolUnfinished);
+            close_tool_wait_locked();
+            if (is_current_locked(cur)) {
+                ++gen_;
+                cur->terminated = true;
+                send_locked(response_event("response.canceled", cur->response_id, cur->gen), nullptr, true);
+            }
+            return ToolRound::TimedOut;
+        }
+    }
+    for (const ToolCall * c : usable) {
+        const auto it = pending_tools_.find(c->id);
+        EB_LOGI(kTag, "tool result call=%s name=%s chars=%zu", c->id.c_str(), c->name.c_str(),
+                it != pending_tools_.end() && it->second ? cp_len(*it->second) : (size_t) 0);
+    }
+    write_tool_messages_locked(calls, kToolUnfinished);
+    close_tool_wait_locked();
+    return ToolRound::Answered;
+}
+
+std::shared_ptr<Session::ResponseCtx> Session::next_hop_locked(const std::shared_ptr<ResponseCtx> & cur) {
+    // §4.10.5: Py's _begin_response as called at session.py:1383, minus what Py got from task cancellation:
+    // a hop whose response is no longer current ends the turn.  No cancel, no join, no reap.
+    if (!is_current_locked(cur)) {
+        return nullptr;
+    }
+    cur->llm.reset();
+    return new_response_locked();
+}
+
+void Session::greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text) {
+    // session.py:1156-1182: TTS only, no output_text events, never in history; the whole text is one delta
+    // through the same chunker, TTS worker and pacer
+    try {
+        bool started = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (is_current_locked(cur)) {
+                pacer_->begin_hop(cur->gen);
+                TtsChunker chunker;
+                std::vector<std::string> chunks = chunker.push(text);
+                std::vector<std::string> tail = chunker.flush();
+                chunks.insert(chunks.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
+                submit_locked(cur, chunks);
+                started = true;
+            }
+        }
+        if (started) {
+            HopStats st;
+            const HopResult hr = pacer_->finish_hop(cur->gen, &st);
+            EB_LOGI(kTag, "greeting done response=%s result=%d frames=%d first_frame_ms=%.1f", cur->response_id.c_str(),
+                    (int) hr, st.frames, st.first_frame_ms);
+            std::lock_guard<std::mutex> lk(mu_);
+            if (hr == HopResult::Done) {
+                send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "completed"));
+            } else if (hr == HopResult::TtsFailed) {
+                EB_LOGW(kTag, "greeting tts unavailable response=%s", cur->response_id.c_str());
+                pacer_->abort(cur->gen);
+                send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_unavailable"));
+            }
+        }
+    } catch (const std::exception & e) {
+        EB_LOGE(kTag, "greeting failed response=%s: %s", cur->response_id.c_str(), e.what());
+        std::lock_guard<std::mutex> lk(mu_);
+        pacer_->abort(cur->gen);
+        send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "tts_error"));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    finish_response_locked(cur);
+}
+
+// =====================================================================================================
+// Speculative LLM (session.py:822-883; plan §4.7.3)
+// =====================================================================================================
+
+void Session::on_early_result(GatewayContext & gw, uint64_t job_id, const AsrResult & result) {
+    // ASR worker thread: leaf locks only (holder_mu, streams_mu), never blocks, never throws (R20).
+    // Its duration (entry -> return, thread start included) is logged at INFO for every call.
+    const auto t0 = Clock::now();
+    const char * outcome = "error";
+    try {
+        if (!gw.settings.llm_speculative) {
+            outcome = "speculative_off";  // session.py:847
+        } else if (std::shared_ptr<Session> s = gw.slot.holder()) {
+            Session * raw = s.get();  // alive while the stream thread holds `owner` (s), which runs the body
+            std::string text = result.text;
+            LlmStream::BodyFn body = [raw, job_id, text](LlmStream & self) {
+                return raw->speculative_body(self, job_id, text);
+            };
+            std::shared_ptr<LlmStream> started = s->streams_.start_chat(s->llm_, std::move(body), s);
+            outcome = started ? "stream_started" : "stream_not_started";
+        } else {
+            outcome = "no_holder";
+        }
+    } catch (const std::exception & e) {
+        EB_LOGE(kTag, "early callback failed job=%llu: %s", ull(job_id), e.what());
+    } catch (...) {
+        EB_LOGE(kTag, "early callback failed job=%llu", ull(job_id));
+    }
+    try {
+        EB_LOGI(kTag, "early callback job=%llu outcome=%s callback_ms=%.3f", ull(job_id), outcome, ms_since(t0));
+    } catch (...) {
+    }
+}
+
+std::optional<std::string> Session::speculative_body(LlmStream & self, uint64_t job_id, const std::string & raw_text) {
+    // The speculative stream's own thread, before the LlmClient request mutex.
+    Json messages;
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        text = py_strip(fault_text(raw_text));
+        // job_id == early_id_ is required, not an optimisation: AsrStream decides under its mu_ and calls
+        // after releasing it, so this can trail a resume, cancel, begin or final takeover, and it reaches
+        // whoever holds the slot now (asr_stream.h EarlyFn).  Job ids are unique per stream.
+        if (job_id == 0 || job_id != early_id_ || closed_ || active_ || spec_llm_) {
+            return std::nullopt;
+        }
+        // the final's full filter (CHG: Py checked non-empty, echo and stop only, session.py:834-843)
+        if (text.empty() || !has_speakable(text) || is_hotword_echo(text, hotwords()) || is_stop_command(text)) {
+            return std::nullopt;
+        }
+        spec_llm_ = self.shared_from_this();
+        spec_llm_text_ = text;
+        messages = llm_messages_locked();
+    }
+    messages.push_back(role_message("user", text));
+    EB_LOGI(kTag, "speculative llm started job=%llu chars=%zu", ull(job_id), cp_len(text));
+    return chat_body(gw_.settings, messages, tools_openai_, "auto");
+}
+
+}  // namespace eb

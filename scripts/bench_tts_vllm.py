@@ -9,6 +9,7 @@ import json
 import os
 import statistics
 import time
+import wave
 from pathlib import Path
 
 import httpx
@@ -69,14 +70,18 @@ def main() -> None:
     parser.add_argument("--ref-text", default=str(Path.home() / ".cache/echobridge/voices/mingyue/reference.txt"))
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--out", default="")
+    parser.add_argument("--save-wav", default="", help="directory for t{text}_r{run}.wav (24 kHz s16)")
     args = parser.parse_args()
+    save_dir = Path(args.save_wav) if args.save_wav else None
+    if save_dir:
+        save_dir.mkdir(parents=True, exist_ok=True)
 
     ref_audio = Path(os.path.expanduser(args.ref_audio))
     ref_text = Path(os.path.expanduser(args.ref_text)).read_text(encoding="utf-8").strip()
     ref_b64 = "data:audio/wav;base64," + base64.b64encode(ref_audio.read_bytes()).decode("ascii")
     rows = []
     with httpx.Client(timeout=120) as client:
-        for text in TEXTS:
+        for ti, text in enumerate(TEXTS):
             payload = {
                 "input": text,
                 "task_type": "Base",
@@ -93,29 +98,49 @@ def main() -> None:
             stalls: list[float] = []
             audio_bytes = 0
             playout = playout_stats([])
-            for _ in range(args.repeat):
+            failures: list[str] = []
+            for run in range(args.repeat):
                 started = time.perf_counter()
                 arrivals: list[tuple[float, int]] = []
                 total = 0
-                with client.stream(
-                    "POST",
-                    args.url + "/v1/audio/speech",
-                    json=payload,
-                    headers={"Authorization": "Bearer EMPTY"},
-                ) as response:
-                    response.raise_for_status()
-                    for chunk in response.iter_bytes():
-                        if not chunk:
-                            continue
-                        arrivals.append((time.perf_counter() - started, len(chunk)))
-                        total += len(chunk)
+                pcm = bytearray()
+                try:
+                    with client.stream(
+                        "POST",
+                        args.url + "/v1/audio/speech",
+                        json=payload,
+                        headers={"Authorization": "Bearer EMPTY"},
+                    ) as response:
+                        response.raise_for_status()
+                        for chunk in response.iter_bytes():
+                            if not chunk:
+                                continue
+                            arrivals.append((time.perf_counter() - started, len(chunk)))
+                            total += len(chunk)
+                            if save_dir:
+                                pcm += chunk
+                except httpx.HTTPError as exc:
+                    # A failed run (e.g. no codec EOS within the token budget)
+                    # is reported, not folded into the latency statistics.
+                    failures.append(f"{type(exc).__name__}: {exc}")
+                    continue
                 firsts.append((arrivals[0][0] if arrivals else 0.0) * 1000.0)
                 totals.append((time.perf_counter() - started) * 1000.0)
                 playout = playout_stats(arrivals)
                 gaps.append(playout["gap_after_first_ms"])
                 stalls.append(playout["stall_ms"])
                 audio_bytes = total
+                if save_dir:
+                    with wave.open(str(save_dir / f"t{ti}_r{run}.wav"), "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(24000)
+                        w.writeframes(bytes(pcm[: len(pcm) // 2 * 2]))
             duration = audio_bytes / 2 / 24000
+            if not firsts:
+                rows.append({"text": text, "chars": len(text), "failures": failures})
+                print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
+                continue
             rows.append(
                 {
                     "text": text,
@@ -130,6 +155,8 @@ def main() -> None:
                     "stall_ms_max": round(max(stalls), 1),
                     "total_ms_p50": round(statistics.median(totals), 1),
                     "rtf_p50": round(statistics.median(totals) / max(1.0, duration * 1000), 3),
+                    "runs_ok": len(firsts),
+                    "failures": failures,
                 }
             )
             print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
