@@ -8,14 +8,12 @@ recognition error), 2-20 s, then the first ``--n`` by file name (the names are
 random ids, so this is a spread over speakers).  It writes 16 kHz mono WAVs and
 ``manifest.jsonl`` under ``--out`` (keep it out of git: ``var/``).
 
-``score`` transcribes every utterance and reports the CER (punctuation and spaces
-removed on both sides).  Either ``--url`` (an OpenAI-compatible
-``/v1/audio/transcriptions``) or ``--hyp`` (JSON lines ``{"id", "text"}`` written by
-another engine's tool).  ``--tts-load`` keeps a vLLM-Omni TTS stream running while
-the URL is transcribed, the "with TTS running" condition of PHASE9.
+``score`` evaluates hypotheses from ``--hyp`` (JSON lines ``{"id", "text"}`` written by
+``echobridge-asr-bench``) or an OpenAI-compatible ``--url`` endpoint, and reports CER
+with punctuation and whitespace removed on both sides.
 
     python scripts/asr_cer.py prepare --tsv FLEURS/test.tsv --tar FLEURS/audio/test.tar.gz --out var/asr_eval/fleurs_cmn
-    python scripts/asr_cer.py score --manifest var/asr_eval/fleurs_cmn/manifest.jsonl --url http://127.0.0.1:18801 --out r.json
+    python scripts/asr_cer.py score --manifest var/asr_eval/fleurs_cmn/manifest.jsonl --hyp hyps.jsonl --out r.json
 """
 
 from __future__ import annotations
@@ -35,8 +33,21 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_tts_cer import edit_distance, norm  # noqa: E402
+_DROP = re.compile(r"[\s\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65!-/:-@\[-`{-~]")
+
+
+def norm(s: str) -> str:
+    return _DROP.sub("", s).lower()
+
+
+def edit_distance(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+        prev = cur
+    return prev[-1]
 
 _LATIN_DIGIT = re.compile(r"[0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]")
 

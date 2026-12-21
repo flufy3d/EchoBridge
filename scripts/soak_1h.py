@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 5 continuous high-density E2E soak test (FakeLLM + full 4-model engine).
+"""Continuous high-density E2E soak test (FakeLLM + full 4-model C++ engine).
 
 Drives the EchoBridge C++ server continuously for ``--duration-s`` (default 3600 s)
 with a rotating workload that exercises every GPU and CPU path:

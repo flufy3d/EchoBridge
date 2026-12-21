@@ -1,30 +1,16 @@
 #!/usr/bin/env python3
-"""Phase 6 gateway benchmark: 30 real ASR/TTS/LLM turns over one WSS session.
+"""End-to-end gateway benchmark: multi-turn real ASR/Preempt/LLM/TTS + cancel over one WSS session.
 
-Measures the same client-side points as the Android app:
+Measures the same client-side latency points as the mobile client:
   * last speech frame -> transcription.completed (endpoint + ASR)
-  * transcription.completed -> first formal audio delta
+  * transcription.completed -> first audio delta & first audible frame
   * response.cancel -> response.canceled
 
-This is not a 1 h/24 h soak.  It is the short acceptance run described in
-docs/BENCHMARK.md; long-running behaviour is covered by the watchdog and by
-normal daily use.
-
-PHASE9 Phase 4 (var/bench/phase9/phase4_interfaces.md §10, phase4_plan.md §6, §8.8) adds, without changing
-any existing field:
-  * per-turn hop-0 fields taken from the turn's FIRST response and never reset by tool hops
-    (first_response_id, hop0_*, first_audible_after_asr_ms, hop0_frame_rms[], hop0_frame_arrival_ms[],
-    frame_holes_ms[]); no transcript or reply text is persisted;
-  * --server-log FILE: joins the server's `preempt`, `hop done`, `hop chat` and greeting lines by response id,
-    and the llm.cpp lines by position (contract §9.6): chunk labels (P / cont), junction gaps, dedup, the
-    retry cause of hop 0's stream, lead_trim_ms (D10), the G-M comparison of /metrics deltas with log counts;
-  * --g MS: silent spans >= G with the five-class attribution and the junction rule (plan §6.1, F48);
-    under D9 the wait classes are reported with each turn's cloud_first_ms, not gated;
-  * --calibrate-g A1.json A2.json: prints G and exits;
-  * --analyze REPORT --server-log LOG [--g MS] --out OUT: the join and the attribution offline;
-  * --voice-cancels N: N voice turns cancelled at hop 0's first output_audio.started;
-  * --resend REPORT: re-sends only the turns of REPORT that failed with provider HTTP 429 (own scrapes);
-  * /metrics scrapes at the start and the end of every run (metrics_start, metrics_end, metrics_delta).
+Supports:
+  * --server-log FILE: joins server preempt/hop/greeting logs with client timings & /metrics deltas
+  * --voice-cancels N: cancels N voice turns at hop 0's first output_audio.started
+  * --g MS / --calibrate-g / --analyze: offline silent-gap attribution
+  * --resend REPORT: re-runs turns that hit upstream HTTP 429
 """
 
 from __future__ import annotations

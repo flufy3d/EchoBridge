@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
-"""silero-vad 6.2.3 JIT weights -> F32 GGUF for the C++ gateway's Silero (PHASE9 phase 3 plan §3.3, §4.6.2).
+"""Convert silero-vad 6.2.3 JIT weights to F32 GGUF for EchoBridge's C++ Silero VAD.
 
-Writes the 15 16 kHz tensors of silero_vad.jit's state_dict (the `_model.*` half; every `_model_8k.*` tensor is
-dropped) as F32 to ~/models/echobridge/silero-vad-6.2.3-f32.gguf, the default of Settings::vad_gguf.
+Writes the 15 16 kHz tensors of silero_vad.jit's state_dict (the ``_model.*`` half;
+``_model_8k.*`` tensors are dropped) as F32 to ``~/models/echobridge/silero-vad-6.2.3-f32.gguf``.
 
-Why the JIT state_dict and not the package's silero_vad_16k.safetensors: the safetensors file is a different
-model and reaches |dp| up to 0.56 against the gateway's silero_vad.onnx, while the JIT weights in F32 with the
-carried 64-sample context match ONNX to <= 4.65e-6 (plan §1 Silero bullet).  Template: the scratchpad's
-silero_parity_jit.py (kept in var/bench/phase9/p3_scaffold/silero_scratch/), whose _map named the same tensors.
+Tensor names are the JIT keys without the ``_model.`` prefix; numpy shapes are written as-is,
+so a PyTorch ``(Cout, Cin, K)`` conv weight reads in ggml as ``ne = [K, Cin, Cout]``.
+The script reads the output back to verify every tensor is F32 and bit-equal to the state_dict.
 
-Tensor names are the JIT keys without the "_model." prefix; numpy shapes are written as-is, so a PyTorch
-(Cout, Cin, K) conv weight reads in ggml as ne = [K, Cin, Cout], row-major in the PyTorch shape.  vad.cpp
-(plain C++ loops, plan R3) checks those ne and reads the data in that (Cout, Cin, K) layout.
-
-The script reads the file back and checks every tensor is F32 and bit-equal to the state_dict.  Parity with the
-gateway's silero_vad.onnx is gate V1 of scripts/vad_parity.py, not part of this script.
-
-Run:  ~/.venvs/echobridge/bin/python scripts/silero_vad_to_gguf.py [--out PATH] [--jit PATH]
+Run:  python scripts/silero_vad_to_gguf.py [--out PATH] [--jit PATH]
 """
 
 from __future__ import annotations

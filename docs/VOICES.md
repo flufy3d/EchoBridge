@@ -1,8 +1,10 @@
 # EchoBridge 多音色（Voice Registry）
 
-状态：Phase 7。默认仍为 `mingyue_v1`，旧设备配置无需修改。
+EchoBridge 支持通过 `voices.json` 注册多个克隆音色，默认音色为 `mingyue_v1`。参考音频、参考文本与声纹/codec 缓存均存放在仓库外（例如 Windows `E:\EchoBridge\voices\mingyue\` 或 Linux `~/.cache/echobridge/voices/mingyue/`），不提交到 Git。
 
-## 1. 三个确认音色
+---
+
+## 1. 默认音色示例
 
 | voice id | 名字 | 描述 | 参考音频 |
 |---|---|---|---|
@@ -10,30 +12,32 @@
 | `mingyue_xixi_v1` | 汐汐 | 明亮活泼，音调偏高 | `candidate_1.wav` |
 | `mingyue_nuonuo_v1` | 糯糯 | 软糯温柔，音量偏轻 | `candidate_2.wav` |
 
-参考音频、参考文本、prompt 缓存全部在仓库外（默认
-`~/.cache/echobridge/voices/mingyue/`），不提交。
+---
 
-## 2. Registry 位置
+## 2. Registry 加载优先级
 
-优先级：
+`engine/src/voices.cpp` 按以下优先级加载音色表：
 
 1. `ECHOBRIDGE_TTS_VOICE_REGISTRY`（显式文件路径）；
 2. `<ECHOBRIDGE_TTS_VOICE_DIR>/voices.json`；
-3. 没有 registry 文件时，若 `candidate_1/2/3.wav` 与 `reference.txt` 都存在，
-   自动注册上表三个音色；否则只注册 `ECHOBRIDGE_TTS_VOICE_ID` 的单默认音色。
+3. 无 registry 文件时，若 `candidate_1/2/3.wav` 与 `reference.txt` 均存在，自动注册上表三个音色；否则仅注册 `ECHOBRIDGE_TTS_VOICE_ID` 对应的单个默认音色。
 
-相关配置：
+相关环境变量（详见 `config/echobridge.example.env`）：
 
 ```env
 ECHOBRIDGE_TTS_VOICE_ID=mingyue_v1
-ECHOBRIDGE_TTS_VOICE_DIR=~/.cache/echobridge/voices/mingyue
+ECHOBRIDGE_TTS_VOICE_DIR=E:\EchoBridge\voices\mingyue
 # 可选；留空即使用 <voice_dir>/voices.json
 ECHOBRIDGE_TTS_VOICE_REGISTRY=
-ECHOBRIDGE_TTS_REF_AUDIO=~/.cache/echobridge/voices/mingyue/reference.wav
-ECHOBRIDGE_TTS_REF_TEXT=~/.cache/echobridge/voices/mingyue/reference.txt
+ECHOBRIDGE_TTS_REF_AUDIO=E:\EchoBridge\voices\mingyue\reference.wav
+ECHOBRIDGE_TTS_REF_TEXT=E:\EchoBridge\voices\mingyue\reference.txt
 ```
 
+---
+
 ## 3. `voices.json` 格式
+
+模板见 [`config/voices.example.json`](../config/voices.example.json)：
 
 ```json
 {
@@ -51,25 +55,23 @@ ECHOBRIDGE_TTS_REF_TEXT=~/.cache/echobridge/voices/mingyue/reference.txt
 ```
 
 - `id`：`^[a-z0-9_]{4,80}$`，必须唯一。
-- `ref_audio` / `ref_text_file`：相对路径按 registry 文件所在目录解析；支持 `~`。
-- `ref_text` 也可以直接内联，优先于 `ref_text_file`。
+- `ref_audio` / `ref_text_file`：相对路径按 `voices.json` 所在目录解析；支持 `~` 与绝对路径（Windows 盘符路径与 POSIX 路径均可）。
+- `ref_text` 可直接内联，优先级高于 `ref_text_file`。
 - `default` 必须指向一个可用音色。
 
-校验失败时不会让网关崩溃：记录 warning，保留能用的音色；默认音色不可用时
-回退到 `ECHOBRIDGE_TTS_VOICE_ID` + `ECHOBRIDGE_TTS_REF_AUDIO` /
-`ECHOBRIDGE_TTS_REF_TEXT`。坏 JSON、重复 ID、缺参考文件都按此处理。
+校验失败（坏 JSON、重复 ID、缺失参考文件等）不会导致服务崩溃：引擎记录 warning 并保留可用音色；默认音色不可用时自动回退到 `ECHOBRIDGE_TTS_VOICE_ID` + `ECHOBRIDGE_TTS_REF_AUDIO` / `ECHOBRIDGE_TTS_REF_TEXT`。
 
-模板：`config/voices.example.json`。
+---
 
-## 4. 会话与未知音色
+## 4. 会话选择与 `GET /voices`
 
-设备在 `session.create` 的 `session.audio.output.voice` 传 voice id：
+客户端在 `session.create` 的 `session.audio.output.voice` 传入 `voice id`：
 
-- 已知 id：使用该音色，`voice_fallback=false`。
-- 未知 id：使用默认音色，`voice_fallback=true`。
+- 已知 id：使用该音色，`voice_fallback=false`；
+- 未知 id：回退默认音色，`voice_fallback=true`；
 - 空字符串或未传：使用默认音色，`voice_fallback=false`。
 
-`session.created` / `session.updated` 会回显：
+`session.created` 回显解析结果：
 
 ```json
 {
@@ -81,9 +83,7 @@ ECHOBRIDGE_TTS_REF_TEXT=~/.cache/echobridge/voices/mingyue/reference.txt
 }
 ```
 
-正式 TTS 使用解析后的 voice id（backchannel 已于 PHASE9 Phase 3 删除）。
-
-`GET /voices` 使用与 WebSocket 相同的 Bearer token，返回：
+`GET /voices` 使用与 WebSocket 相同的 `Authorization: Bearer <token>`，返回公开音色列表（不含文件路径、token 或内部信息）：
 
 ```json
 {
@@ -94,51 +94,31 @@ ECHOBRIDGE_TTS_REF_TEXT=~/.cache/echobridge/voices/mingyue/reference.txt
 }
 ```
 
-响应不包含参考音频路径、token 或内部 URL。
+---
 
-## 5. TTS 缓存与预热
+## 5. 引擎内的声纹编码与缓存
 
-- `VLLMTTSClient` 为每个 voice 使用各自的 `ref_audio` / `ref_text`；未知 voice
-  使用默认参考。
-- `Qwen3TTSClient` 继续把 `voice_id` 发给 worker，由 worker 选择 prompt。
-- 缓存 key 是 `(voice, text)`，不同音色不会互相命中。
-- 启动时默认音色的 greeting 同步预热（backchannel 预热已于 PHASE9 Phase 3 删除）；其他音色用后台任务预热，
-  不阻塞网关启动。会话选择其他音色时调用 `ensure_warm(voice)`。
-- `close()` 取消后台预热任务。
-- `MockTTS` 按 voice hash 偏移五声音阶，测试里可直接听/比对出不同音色。
+- 启动时 `echobridge-server` 为每个注册音色解析参考音频与文本：
+  1. 若同目录存在 `<voice_id>.voice.json` 且其 `ref_audio_sha256`、`id`、`ref_text` 与当前配置完全匹配，直接复用；
+  2. 否则使用内置 Qwen3-TTS 声纹/音频编码器（`mmproj`）从 `ref_audio` 现场编码并缓存到磁盘（按参考音频、参考文本与 `mmproj` 元信息做 key）。
+- TTS 音频 LRU 缓存按 `(voice_id, text)` 隔离，不同音色互不串音；固定问候语在启动时预热并 pin 在缓存中。
 
-## 6. HF worker（`tts_worker.py`）
+---
 
-- 启动时加载 registry；默认音色的 prompt 同步加载，其他音色首次请求时 lazy 加载。
-- prompt 文件：
-  - 默认音色：`prompt.pt` / `prompt.meta.json`（兼容旧缓存）；
-  - 其他音色：`prompt.<voice_id>.pt` / `prompt.<voice_id>.meta.json`。
-- `_ref_hash` 包含该音色的参考音频、参考文本和模型路径。
-- `POST /v1/synthesize` 读取 `voice_id`；未知音色回退默认；响应头
-  `X-Voice-Id` 返回实际使用的音色。
-- `GET /healthz` 增加 `default_voice` 和
-  `voices:[{id,name,default,prompt_cached}]`。
-
-## 7. 生成/重建 registry
+## 6. 生成参考音色与新增音色
 
 ```bash
-# 生成三个候选、reference.wav、reference.txt、voices.json（需要 VoiceDesign 模型）
-~/.venvs/echobridge-tts/bin/python scripts/design_voice.py
+# 离线使用 Qwen3-TTS-12Hz-1.7B-VoiceDesign 生成 3 个候选参考音频与 voices.json
+python scripts/design_voice.py
 
-# 只扫描 candidate_*.wav 重建 voices.json（不需要模型）
-python scripts/build_voice_registry.py
-python scripts/build_voice_registry.py --default-candidate 1
+# 仅扫描 candidate_*.wav 重建 voices.json（无需加载模型）
+python scripts/build_voice_registry.py --dir E:\EchoBridge\voices\mingyue
+python scripts/build_voice_registry.py --dir E:\EchoBridge\voices\mingyue --default-candidate 1
 ```
 
-`design_voice.py` 默认把 candidate 3 作为 `mingyue_v1`；`--default-candidate`
-可改为 1/2/3，并把该候选复制为兼容旧配置的 `reference.wav`。
+新增自定义音色步骤：
 
-## 8. 新增音色
-
-1. 把参考音频放到 voice 目录（仓库外）。
-2. 在 `voices.json` 的 `voices` 数组增加一项，确保 id 唯一、参考文件存在。
-3. 如需新音色使用 HF worker，首次请求会自动生成
-   `prompt.<voice_id>.pt`；也可以提前预热。
-4. 重启网关和 TTS worker，让两者重新加载 registry：
-   `systemctl --user restart echobridge-tts echobridge-gateway`。
-5. 设备端通过 `GET /voices` 获取列表后即可选择。
+1. 将 5–10 s、清晰无削波的参考 WAV 放到仓库外的音色目录；
+2. 在 `voices.json` 的 `voices` 数组中添加一条记录；
+3. 重启 `echobridge-server`（Windows 重新启动计划任务 `EchoBridge Server`；Linux `systemctl --user restart echobridge-gateway`）；
+4. 客户端通过 `GET /voices` 获取更新后的列表即可切换。

@@ -5,7 +5,7 @@
 
 ## 1. 进程拓扑
 
-Phase 9 已将原先的 Python 网关 + vLLM-Omni TTS + vLLM/HF ASR 多进程架构合并为**单进程 C++/CUDA 引擎**：
+EchoBridge 为**单进程 C++/CUDA 引擎**，四个本地模型与云端 LLM 客户端运行在同一进程内：
 
 ```text
 客户端 ── wss://<host>.<tailnet>.ts.net:8443 ── Tailscale Serve（仅 tailnet）

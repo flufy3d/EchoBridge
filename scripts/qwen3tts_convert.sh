@@ -1,17 +1,31 @@
 #!/usr/bin/env bash
-# Convert Qwen3-TTS-12Hz-0.6B-Base to GGUF with the fork's converter (CPU only, run inside WSL).
-# Q8_0 is what the engine runs; F32 is only for the bit-level parity check against HF (docs/PHASE9.md §2.2).
+# Convert Qwen3-TTS-12Hz-0.6B-Base (HF safetensors) to GGUF (talker Q8_0 + mmproj Q8_0) using flufy3d/llama.cpp.
+# Existing output files are kept.
 set -euo pipefail
 export CUDA_VISIBLE_DEVICES=""
-PY=~/.venvs/echobridge-tts-vllm/bin/python
-SRC=~/.cache/echobridge/models/Qwen3-TTS-12Hz-0.6B-Base
-OUT=~/models/echobridge
-cd ~/src/llama.cpp
-export PYTHONPATH=$PWD/gguf-py
-/usr/bin/time -f "talker bf16 %e s, %M KB" $PY convert_hf_to_gguf.py "$SRC" --outtype bf16 --outfile $OUT/qwen3tts-0.6b-talker-bf16.gguf
-/usr/bin/time -f "mmproj bf16 %e s, %M KB" $PY convert_hf_to_gguf.py "$SRC" --mmproj --outtype bf16 --outfile $OUT/qwen3tts-0.6b-mmproj-bf16.gguf
-/usr/bin/time -f "mmproj q8 %e s, %M KB" $PY convert_hf_to_gguf.py "$SRC" --mmproj --outtype q8_0 --outfile $OUT/qwen3tts-0.6b-mmproj-q8_0.gguf
-/usr/bin/time -f "talker f32 %e s, %M KB" $PY convert_hf_to_gguf.py "$SRC" --outtype f32 --outfile $OUT/qwen3tts-0.6b-talker-f32.gguf
-/usr/bin/time -f "mmproj f32 %e s, %M KB" $PY convert_hf_to_gguf.py "$SRC" --mmproj --outtype f32 --outfile $OUT/qwen3tts-0.6b-mmproj-f32.gguf
-build/bin/llama-quantize $OUT/qwen3tts-0.6b-talker-bf16.gguf $OUT/qwen3tts-0.6b-talker-q8_0.gguf Q8_0
-ls -la $OUT
+PY="${PYTHON:-python3}"
+LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/src/llama.cpp}"
+SRC="${SRC:-$HOME/.cache/echobridge/models/Qwen3-TTS-12Hz-0.6B-Base}"
+OUT="${OUT:-$HOME/models/echobridge}"
+QUANTIZE="${QUANTIZE:-$LLAMA_CPP_DIR/build/bin/llama-quantize}"
+
+mkdir -p "$OUT"
+cd "$LLAMA_CPP_DIR"
+export PYTHONPATH="$PWD/gguf-py"
+
+conv() {
+    local label=$1 out=$2; shift 2
+    if [ -s "$out" ]; then echo "$label: keep $out"; return; fi
+    "$PY" convert_hf_to_gguf.py "$SRC" "$@" --outfile "$out.part"
+    mv "$out.part" "$out"
+}
+
+conv "talker bf16" "$OUT/qwen3tts-0.6b-talker-bf16.gguf" --outtype bf16
+conv "mmproj q8"   "$OUT/qwen3tts-0.6b-mmproj-q8_0.gguf" --mmproj --outtype q8_0
+if [ -s "$OUT/qwen3tts-0.6b-talker-q8_0.gguf" ]; then
+    echo "talker q8: keep $OUT/qwen3tts-0.6b-talker-q8_0.gguf"
+else
+    "$QUANTIZE" "$OUT/qwen3tts-0.6b-talker-bf16.gguf" "$OUT/qwen3tts-0.6b-talker-q8_0.gguf.part" Q8_0
+    mv "$OUT/qwen3tts-0.6b-talker-q8_0.gguf.part" "$OUT/qwen3tts-0.6b-talker-q8_0.gguf"
+fi
+ls -la "$OUT"/qwen3tts-*

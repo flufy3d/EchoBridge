@@ -1,6 +1,6 @@
 # Windows Native Deployment (No WSL)
 
-EchoBridge Phase 9 runs natively on Windows as a single C++/CUDA process
+EchoBridge runs natively on Windows as a single C++/CUDA process
 (`echobridge-server.exe`) with all four models resident (Silero VAD, Qwen3-ASR
 Q8_0, Qwen3-TTS Q8_0, Qwen3-0.6B Preempt Q4_K_M) in **~3.55 GB** whole-card VRAM
 on an RTX 3070 8 GB, starting in **~7 s** with zero WSL overhead.
