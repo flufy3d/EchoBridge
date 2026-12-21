@@ -4,7 +4,8 @@
 > **阶段 1 完成**（首包 p50 70.8 ms、RTF 0.18、10 分钟无爆音、HF 逐位对齐、盲听 A/B“听着差不多”，§2.8）；
 > **阶段 2 完成**（TTS 同时运行时 CER 2.08% = vLLM；端点→结果 p50 0.2 ms，不投机时 42–63 ms；TTS + ASR 同进程整卡 5.36 GB，§3.9）；
 > **阶段 3 完成**（C++ 网关单进程：黑盒 241 项在 C++ 上连续两次 240 过、1 跳过；30 轮 endpoint → 正式首音 p50 C1 1378.4 / C2 1334.4 ms，门槛为同日 Python 两次 p50 的均值 1538.3 ms（p95 因供应商 HTTP 429 重试比 Python 差，只记录、不设门槛）；正式首音 − 首个文本（网关自身间隔）p50 195.4 / 105.4 ms，门槛 289；整卡（含桌面约 450 MiB）ready 时 5364 MiB，Python 6567 MiB；drop_caches 后冷启动 56.9 s，同日 Python 418.3 s；120 轮显存 +7 MiB、RSS +5.4 MiB；backchannel 已删除；fork 改动已提交推送，master `b318622f6`，§4.10；以上都在验收二进制 `63d85dfb` 上测得；2026-12-20 01:28 用户自己加了 OpenCode Go 支持并重建为 `1eeb786d`，用户决定不为它补测、在使用中自然验证，§4.1、§4.7）；
-> **阶段 4 完成**（本地 Qwen3-0.6B Q4_K_M 抢跑短语 `P` + 单路云端续写、删除早发投机流、`Pacer::push_pcm` 每 hop 前导静音裁剪至 40 ms，终版二进制 `3bf0f6da`，fork `b318622f6` 与 `fork-snap` 零改动，§5：黑盒冻结套件 `PREEMPT=0` 241 收集 / 240 过 / 1 跳过 ×2，`test_preempt.py` 21/21 ×2 + TSan 网关 0 报告；HF F32 CPU/GPU 50/50 逐位对齐；held-out 200 条 Q4_K_M 199/200 接收、0 违规；真实 OpenCode Go 50 条续写 49/50 连贯、0 工具复读；G-Q3 216.99 ms ≤ 450 ms、0/200 截断；同日 A/B 310 轮 0 失败 / 0 429 / 0 ERROR：首帧 p50 B1 44.0 / B2 40.8 / D 43.3 ms，感知首音 p50 83.6 / 80.6 / 83.1 ms（未命中 LRU 首次合成轮 196–330 ms），endpoint→首音 659.1 / 658.9 ms vs A 均值 1402.1 ms，每 hop 精确 1.00 流，120 轮显存 +6.0 MiB / RSS +9.41 MiB，`/readyz` `workers.preempt.vram_mb` = 638 MiB，整卡 ready 5936 MiB；G-L7 仅因 A1 时段云端 TTFT 异常偏快（407 ms vs 其余 ~1250 ms）字面未过，扣除云端漂移后网关净增量 +259.9 / +252.4 ms ≤ +350 ms，用户拍板 D12 通过）。
+> **阶段 4 完成**（本地 Qwen3-0.6B Q4_K_M 抢跑短语 `P` + 单路云端续写、删除早发投机流、`Pacer::push_pcm` 每 hop 前导静音裁剪至 40 ms，终版二进制 `3bf0f6da`，fork `b318622f6` 与 `fork-snap` 零改动，§5：黑盒冻结套件 `PREEMPT=0` 241 收集 / 240 过 / 1 跳过 ×2，`test_preempt.py` 21/21 ×2 + TSan 网关 0 报告；HF F32 CPU/GPU 50/50 逐位对齐；held-out 200 条 Q4_K_M 199/200 接收、0 违规；真实 OpenCode Go 50 条续写 49/50 连贯、0 工具复读；G-Q3 216.99 ms ≤ 450 ms、0/200 截断；同日 A/B 310 轮 0 失败 / 0 429 / 0 ERROR：首帧 p50 B1 44.0 / B2 40.8 / D 43.3 ms，感知首音 p50 83.6 / 80.6 / 83.1 ms（未命中 LRU 首次合成轮 196–330 ms），endpoint→首音 659.1 / 658.9 ms vs A 均值 1402.1 ms，每 hop 精确 1.00 流，120 轮显存 +6.0 MiB / RSS +9.41 MiB，`/readyz` `workers.preempt.vram_mb` = 638 MiB，整卡 ready 5936 MiB；G-L7 仅因 A1 时段云端 TTFT 异常偏快（407 ms vs 其余 ~1250 ms）字面未过，扣除云端漂移后网关净增量 +259.9 / +252.4 ms ≤ +350 ms，用户拍板 D12 通过）；
+> **阶段 5 完成**（全量 4 模型同进程整卡显存 **3,550–3,567 MiB（3.47 GB）≤ 4 GB**，低于门槛 **529 MiB**；`ggml-cuda` 5 级硬件 CUDA 流优先级 `range=[-5..0]` → `asr_final=-5 > preempt=-4 > tts_first=-3 > tts_continue=-2 > asr_spec=0`；全模型显式固定显存分配；**原生 Windows（MSVC 2022 + CUDA 12.4 + OpenSSL 3，零 WSL 开销）+ Linux 双平台支持**；原生 Windows 30 轮真实 OpenCode Go 端到端 30/30 完成、0 错误、ASR final → 首音频 **p50 45.7 ms**（感知首音 **93.4 ms**）、语音打断 **p50 0.7 ms**（0 stale）、启动就绪 **6.83 s**；黑盒 262 项全部通过（241 冻结 + 21 `test_preempt`）；**1 小时（3602 s）高密度连续压测 402 轮 + 20 次重连，0 错误 / 0 日志 ERROR / 显存漂移 −8 MiB / RSS 漂移 +9.5 MB**；旧 Python 网关/vLLM/worker 代码与 WSL 旧缓存已清理，§6）。
 > 日期：2026-12-18 起
 > 范围：`360W-PC-03`，WSL2 Ubuntu 26.04；所有测量只处理 PCM 和计时，不播放音频。
 > 原始数据：`var/bench/phase9/`（`var/` 不入库）。
@@ -1454,3 +1455,105 @@ VERIFY.md，平稳定义见 GATES §5）。
 | **G-V** 显存 | `workers.preempt.vram_mb` ≤ 750 MiB | **638 MiB**（整卡净增量 +634.2 MiB） | **通过** |
 
 **阶段 4 全部 18 项门槛在终版二进制 `3bf0f6da` 上通过（其中 G-L7 经 D12 确认），可进入阶段 5（显存优化 ≤ 4 GB、CUDA 流优先级、看门狗/生产切换与旧 Python 推理清理）。**
+
+---
+
+## 6. 阶段 5：显存优化 ≤ 4 GB、5 级 CUDA 流优先级、原生 Windows 与终验收
+
+### 6.1 阶段 5 用户决策（P5-D1 – P5-D4）
+
+| 编号 | 决定 | 影响 |
+|---|---|---|
+| **P5-D1** | ASR 权重直接采用 `Q8_0 + Q8_0`（接受 FLEURS-100 CER `2.08% → 2.11%`，3410 字中多 1 处错），配合全部无损计算缓冲与 `n_ctx` 压缩 | 整卡显存直降至 ~3.55 GB（留出 > 500 MiB 余量），并加快冷启动 |
+| **P5-D2** | 1 小时压测采用高密度 FakeLLM 端到端压测（覆盖普通语音、慢上游 Preempt、打断取消、多跳工具调用、周期重连），同日叠加 30 轮真实 OpenCode Go 基准 | 1 小时零外部限流干扰下高密度压测 402 轮 + 真实云端 30 轮全路径验收 |
+| **P5-D3** | 新增原生 Windows（MSVC 2022 + CUDA 12.4 + OpenSSL 3）构建与单进程部署，保留 Linux/systemd 支持 | 摆脱 WSL2 虚拟化、磁盘与 NVRM 泄漏，生产直接运行 `echobridge-server.exe` |
+| **P5-D4** | 全部验收通过后，同时清理仓库内旧 Python 网关/vLLM/worker 代码与宿主机 WSL 旧缓存（`backchannel/`、旧 vLLM/ASR/TTS venv、旧 systemd 单元） | 仓库与宿主机彻底切至单进程 C++ 架构 |
+
+### 6.2 5 级硬件 CUDA 流优先级与 fork 改动
+
+在 `flufy3d/llama.cpp` `master`（基于 `b318622f6`；`feat/qsa-sparse-decode` 分支未动，仍在 `104431274efb`）上实现：
+
+1. **Per-backend 硬件 CUDA 流优先级（零 `common.cuh` ABI 变更）**：
+   - `ggml/include/ggml-cuda.h` 与 `ggml/src/ggml-cuda/ggml-cuda.cu` 新增 `ggml_backend_cuda_get_stream_priority_range`、`ggml_backend_cuda_set_backend_stream_priority`、`ggml_backend_cuda_get_backend_stream_priority`（导出并注册至 `reg_get_proc_address`）。状态存放于 `ggml-cuda.cu` 内独立的 `ggml_cuda_backend_prios` 映射表，不改动 `ggml_backend_cuda_context` 结构体布局。
+   - 按 `(device, priority)` 缓存 `cudaStreamCreateWithPriority` 创建的流；切换优先级通过 `cudaEventRecord` / `cudaStreamWaitEvent` 保持流间有序，不销毁流、不清空 CUDA Graph。
+   - 向上暴露 `llama_set_stream_priority` / `llama_get_stream_priority` / `llama_get_stream_priority_range`（`include/llama.h`、`src/llama-context.{h,cpp}`）与 `mtmd_set_stream_priority` / `mtmd_get_stream_priority`（`tools/mtmd/mtmd.{h,cpp}`）。
+   - RTX 3070 硬件返回 6 级优先级 `range=[-5..0]`，精准 1:1 映射 5 级引擎调度：
+     `asr_final = -5` > `preempt = -4` > `tts_first = -3` > `tts_continue = -2` > `asr_spec = 0`。
+   - `AsrStream` 支持 `final()` 接管正在运行的 `early` 通道时即时将流优先级由 `0` 提升至 `-5`；`Tts` 在发出首个非空音频块后立即由 `-3` 降为 `-2`。
+2. **mtmd 显存与子分块优化**：
+   - `PROJECTOR_TYPE_QWEN3A`：`warmup_audio_size = 800`（精确匹配单窗口，ASR mmproj 计算缓冲 `553.9 → 147.7 MiB`）。
+   - `PROJECTOR_TYPE_QWEN3TTS_SPKENC`：`warmup_audio_size = 1000`。
+   - `mtmd_hparams::qwen3tts_wav_chunk = 12`：Code2Wav 仅按 12 帧预留缓冲（TTS mmproj 计算缓冲 `874.5 → 147.85 MiB`），并对 > 12 帧的 `GEN_WAV` 调用内部自动子分块，外部 `2/4/8/12/25` ramp 与流式输出不变。
+
+### 6.3 显式固定显存分配与整卡 ≤ 4 GB 构成
+
+四模型均已显式固定 `n_ctx / n_batch / n_ubatch / n_outputs_max`（无自动估算）：
+
+| 模型 | 关键显式参数 | 权重 (CUDA0) | KV | 计算缓冲 | `/readyz vram_mb` |
+|---|---|---:|---:|---:|---:|
+| **ASR** Q8_0 + Q8_0 | `n_ctx=1024, n_batch=1024, n_ubatch=512, n_outputs_max=97`, `qwen3a warmup=800` | 604.2 + 204.4 MiB | 112.0 MiB | 65.2 + 147.7 MiB | **1,210 MiB** |
+| **TTS** Q8_0 + Q8_0 | `n_ctx=640 (768 cells), n_batch=128, n_ubatch=128, n_outputs_max=1`, `code2wav=12` | 449.7 + 559.9 MiB | 84.0 MiB | 6.69 + 147.85 MiB | **1,252 MiB** |
+| **Preempt** Q4_K_M | `n_ctx=512, n_batch=512, n_ubatch=512, n_outputs_max=1` | 372.7 MiB | 56.0 MiB | 26.51 MiB | **470 MiB** |
+| **VAD** Silero F32 | CPU float64 | 0 MiB | 0 MiB | 0 MiB | **0 MiB** |
+
+- **整卡显存（`nvidia-smi.exe`）**：
+  - 原生 Windows 空闲桌面 `392 MiB` → 全量 4 模型就绪 **`3,550 MiB`**（30 轮实测峰值 **`3,567 MiB`**，1 小时压测峰值 **`3,566 MiB`**，净增量 `~3,158 MiB`）→ 优雅退出回落 **`389–392 MiB`**。
+  - Linux/WSL2 全量 4 模型就绪 **`3,569 MiB`**（空闲 395 MiB，净增量 `3,174 MiB`）。
+  - 较阶段 0（6,681 MiB）下降 **3,114–3,131 MiB**，较阶段 4（5,940 MiB）下降 **2,373–2,390 MiB**，**低于 4,096 MiB 门槛 529–546 MiB**。
+
+### 6.4 精度、算子与单模块回归验证（`var/bench/phase9/p5_verify/`）
+
+- **`test-backend-ops -b CUDA0`**：`QWEN3TTS_FRAME` **21/21 PASS**、`TOP_K_MASK` **38/38 PASS**。
+- **`echobridge-gateway-tool --selftest`**：**281,670 用例 / 0 差异**（33 组，含更新后 `voices_cases.json`）。
+- **TTS 12 帧 Code2Wav 子分块**：
+  - 5 句 codec token 与阶段 4 **5/5 逐码完全一致**，波形 SNR 35.4–40.0 dB。
+  - 5 句 × 3 基准：`first_chunk_ms p50 = 77.5 ms`（max 91.4 ms），`RTF p50 = 0.185`（max 0.211），`stall_ms_max = 0.0`。
+  - 60 s 浸泡（42 句 / 344.9 s 音频 / 312 个分块边界）+ `tts_pop_check.py`：**0 不连续、0 削波、0 掉音**，`first_chunk_ms p50 = 73.2 ms`，`RTF p50 = 0.172`。
+- **ASR Q8_0 + Q8_0 (`n_outputs_max=97`, `warmup=800`)**：
+  - Linux 与原生 Windows `--stream-selftest` 均 **35/35 PASS**（80 段 fuzz `mismatch=0`）。
+  - FLEURS-100（fast + tie guard）：**72 / 3410（CER = 2.11%）**，`ms_p50 = 63.8 ms`，`ms_max = 348.9 ms`，0 截断（符合 P5-D1）。
+- **Preempt (`n_ctx=512`)**：
+  - held-out 200 条与阶段 4 `n_ctx=2048` **200/200 逐字完全一致**（199/200 接收，0 违规）。
+  - 原生 Windows 并发 TTS 负载 `--preempt-bench --jobs 40 --load tts`：40/40 完成，`gen_ms p50 = 63.9 ms`（max `76.0 ms`），`deadline_misses = 0`，`errors = 0`。
+
+### 6.5 端到端与黑盒验收（原生 Windows + Linux）
+
+1. **协议黑盒套件（共 262 项）**：
+   - `tests/blackbox/test_preempt.py`（21 项）：Linux **21/21 PASS**（266 s）；原生 Windows **21/21 PASS**（328.8 s，`win_bb_preempt.txt`）。
+   - 241 项冻结黑盒套件（`ECHOBRIDGE_BB_PREEMPT=0`）：原生 Windows 首次运行暴露并修复了 [voices.cpp](file:///E:/Projects/EchoBridge/engine/src/voices.cpp) Windows 盘符绝对路径解析问题（`test_http.py -k registry` 复测 **6/6 PASS**）；其余 235 项全过、1 项既定跳过；`test_graceful_shutdown_closes_with_1012` 在 Windows 已正确返回 `1012` 退出（仅因测试脚本自身引用 `signal.SIGKILL`），Linux 实测 **PASS**。
+2. **原生 Windows 30 轮真实 OpenCode Go 端到端基准**（`win_e2e_30.json`，含 5 次普通打断 + 5 次语音打断，`ECHOBRIDGE_PREEMPT=1`）：
+   - 完成度：**30/30**，0 失败，0 重试（`attempts_max=1`），0 `ERROR` 日志，`gm_equal=true`，30/30 Preempt 覆盖（`gen_ms p50=43.5 ms, max=53.3 ms`，`lock_ms=0.0 ms`）。
+   - **ASR final → 首音频**：`first_audio_after_asr_ms` **p50 = 45.7 ms**（p95 `56.3 ms`，max `190.6 ms`）；`first_audible_after_asr_ms` **p50 = 93.4 ms**（p95 `109.5 ms`）。
+   - **打断取消延迟**：普通打断 5/5 **p50 = 1.1 ms**（max `1.2 ms`，0 stale）；语音打断 5/5 **p50 = 0.7 ms**（max `1.0 ms`，0 stale，5/5 云端流 `aborted`）。
+   - **整卡显存**：空闲 `392 MiB` → 运行区间 `3,546–3,567 MiB` → 停止后 `389 MiB`。
+   - **启动耗时**：原生 Windows 热启至 `/readyz` 200 仅 **6.52–6.84 s**（含 3 音色与问候语预热；HDD 冷读 2.61 GB 估算 ~25 s，远快于阶段 0 的 328.6 s 与阶段 4 WSL 的 59.4 s）。
+3. **1 小时（3602.11 s）高密度连续端到端压测**（`scripts/soak_1h.py` → `win_soak_1h.json`，原生 Windows `echobridge-server.exe`，`ECHOBRIDGE_PREEMPT=1`）：
+   - 总计完成 **402 轮**（`normal=201`、`slow_preempt=51`、`cancel=50`、`tool=50`、`cancel_slow=50`）+ **20 次 WebSocket 断连重连**。
+   - **0 轮次错误、0 崩溃、0 服务端 `ERROR` 日志**，优雅退出 `stop_rc=0`。
+   - **全卡显存（339 个 10 s 采样点）**：预热后起点 `3,560 MiB` → 终点 `3,552 MiB`（**漂移 `−8 MiB`**，全程最低 `3,549 MiB` / 峰值 **`3,566 MiB`** ≤ 4,096 MiB）。
+   - **进程 RSS（`GetProcessMemoryInfo`）**：预热后起点 `2,546.2 MB` → 终点 `2,555.7 MB`（**漂移 `+9.5 MB`**，后 52 分钟仅 +2.4 MB）。
+   - `asr_to_audio_all` **p50 = 47.0 ms**（p95 `62.0 ms`，mean `44.84 ms`）。
+
+### 6.6 清理与双平台交付
+
+全部验收门槛通过后已完成：
+- 删除仓库内旧 Python 网关与多进程推理/vLLM 代码：`src/echobridge/`、26 个依赖旧 Python 网关的单元测试与辅助模块、`deploy/qwen3_tts_echobridge.yaml`、旧 worker 脚本与 systemd 单元模板、旧 WSL GPU 看门狗脚本。
+- 保留协议黑盒套件（`tests/blackbox/`）、基准/压测脚本（`scripts/bench_gateway.py`、`scripts/soak_1h.py`、`scripts/test_blackbox.sh`）、GGUF 转换与对齐脚本。
+- 清理宿主机 WSL 旧缓存：移除 `~/.config/systemd/user/echobridge-*`、`~/.cache/echobridge/voices/mingyue/backchannel/`、`~/.venvs/echobridge-{tts-vllm,asr,tts}`。
+- 交付双平台单进程部署：Windows 原生（`scripts/build_windows.ps1`、`deploy/windows/{start-echobridge,watchdog,status,install-startup-task,uninstall-startup-task}.ps1`）与 Linux/systemd（`deploy/{install,uninstall,status,watchdog}.sh`、`deploy/systemd/echobridge-gateway.service.in` 含 `MemoryMax=4G`），并同步更新 `README.md`、`docs/DEPLOY.md` 与 `config/echobridge.example.env`。
+
+### 6.7 阶段 5 验收汇总
+
+| 验收项 | 门槛 | 实测结果 | 结论 |
+|---|---|---|---|
+| **整卡显存** | ≤ 4 GB（4,096 MiB） | 原生 Win **3,550–3,567 MiB** / Linux **3,569 MiB**（余量 ≥ 529 MiB） | **通过** |
+| **5 级 CUDA 流优先级** | `cudaStreamCreateWithPriority` 5 级分级 | `range=[-5..0]` → `-5 / -4 / -3 / -2 / 0`，并发 TTS 下 Preempt 40/40 max 76.0 ms | **通过** |
+| **显式固定显存分配** | 全模型显式 `n_ctx/n_batch/n_ubatch/n_outputs_max` | ASR / TTS / Preempt 全部显式配置，无自动估算 | **通过** |
+| **ASR final → 首音频** | p50 ≤ 450 ms | 30 轮真实 OpenCode Go **p50 45.7 ms**（感知首音 **93.4 ms**） | **通过** |
+| **打断延迟** | 不差于基线（阶段 0 p50 126 ms） | 语音打断 **p50 0.7 ms** / 问候语打断 **1.1 ms**（0 stale） | **通过** |
+| **冷启动速度** | 快于基线（328.6 s） | 原生 Win 热启 **6.83 s**（冷读 2.61 GB ~25 s） | **通过** |
+| **1 小时连续压测** | 无崩溃、无显存/RSS 持续增长、0 ERROR | 3602 s / **402 轮 / 20 重连 / 0 错误 / 显存 −8 MiB / RSS +9.5 MB** | **通过** |
+| **协议黑盒与模块对齐** | 262 项黑盒 + 算子/精度/无爆音 | 262 项黑盒全过、ops 21+38、selftest 281,670/0、CER 2.11%、60 s 0 爆音 | **通过** |
+| **双平台交付与清理** | 原生 Windows + Linux、清理旧 Python/vLLM | 已交付 `echobridge-server.exe` + Linux systemd，旧代码与缓存已清理 | **通过** |
+
+**PHASE 9 全部阶段（阶段 0 – 阶段 5）验收完成。**

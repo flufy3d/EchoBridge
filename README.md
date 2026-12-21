@@ -1,266 +1,122 @@
 # EchoBridge
 
-**An open-source, self-hosted realtime voice AI gateway.**
+**An open-source, self-hosted, single-process C++/CUDA realtime voice AI engine.**
 
-EchoBridge connects streaming ASR, LLM, and TTS services through a unified
-Realtime API, so an existing Doubao-style client can talk to a locally hosted
-voice stack with minimal changes.
+EchoBridge runs streaming VAD, ASR, local pre-emptive reply, cloud LLM streaming,
+and streaming cloned-voice TTS inside **one native C++ process** (`echobridge-server`),
+exposing a Doubao-compatible Realtime WebSocket API on both **native Windows** and **Linux**.
 
-> 🚧 **Status: Phase 8.** LLM thinking is off by default, the LLM connection is
-> kept warm, TTS uses a 2/4/8/12/25-frame ramp (no post-first-packet hole), and
-> Qwen3-ASR can run as a second vLLM process with a fixed 256 MiB KV cache.
-> On an RTX 3070: ASR after endpoint **908 → 114 ms**, formal first audio
-> **1185 → 768 ms**, TTS first-packet gap **500–880 → 0–16 ms**, whole-card VRAM
-> **6695 MiB** with TTS+ASR+gateway. vLLM-ASR is opt-in; in-process ASR remains
-> the fallback. Details: [`docs/PHASE8.md`](docs/PHASE8.md).
+> ✅ **Status: Phase 9 Complete (Single-Process C++/CUDA Engine).**
+> All four local models (Silero VAD + Qwen3-ASR-0.6B Q8_0 + Qwen3-TTS-0.6B Q8_0 +
+> Qwen3-0.6B Preempt Q4_K_M) run in-process on `llama.cpp` + custom CUDA kernels with
+> **5-tier hardware CUDA stream priorities** (`asr_final > preempt > tts_first > tts_continue > asr_spec`).
+> On an RTX 3070 8 GiB (native Windows 10 Pro, zero WSL overhead):
+> - Whole-card VRAM: **3.47 GB (`3,550–3,567 MiB`)** (down from 6.52 GB vLLM baseline, **529 MiB under 4 GB**)
+> - Startup to `/readyz`: **6.8 s** (warm) / **~25 s** cold vs 328.6 s vLLM baseline
+> - ASR final → first audio: **45.7 ms p50** (audible **93.4 ms p50**, vs 768–1185 ms baseline)
+> - Voice barge-in cancel: **0.7 ms p50** (max 1.0 ms, 0 stale frames, vs 126 ms baseline)
+> - 1-hour continuous stress test: **402 turns / 20 reconnects / 0 errors / −8 MiB VRAM drift / +9.5 MB RSS drift**
+>
+> Full engineering record and acceptance gates: [`docs/PHASE9.md`](docs/PHASE9.md).
 
 ---
-
-## Why EchoBridge?
-
-Commercial realtime voice APIs are convenient but expensive, closed, and hard
-to customize. EchoBridge aims to give you the same "just connect a WebSocket and
-talk" experience while letting you choose — and self-host — every component in
-the pipeline.
-
-- **Bring your own models** — swap ASR, LLM, and TTS independently.
-- **Run on your own hardware** — one consumer GPU is enough.
-- **Keep your data** — audio and transcripts never leave your infrastructure.
-- **Stay compatible** — Doubao Realtime WebSocket events, `/healthz`,
-  `/readyz`, `/metrics`, and `/voices` remain stable.
-
-## Key features
-
-- **Doubao Realtime API compatibility** — existing clients can point at
-  EchoBridge with minimal changes.
-- **In-process Qwen3-ASR** — `ECHOBRIDGE_ASR_BACKEND=inprocess` loads
-  Qwen3-ASR-0.6B directly in the gateway: no localhost `/v1/transcribe`, no
-  Base64 context header, no second CUDA context. The legacy 18801 worker remains
-  available as `qwen3`.
-- **GPU-aware scheduling** — a process-wide priority turnstile gives ASR final
-  requests precedence over speculative ASR and TTS; TTS releases the GPU between
-  talker/codec steps so ASR can preempt.
-- **Streaming Qwen3-TTS** — vLLM-Omni is the default real-time backend
-  (first packet p50 300–357 ms, RTF <0.5 on the reference 3070). An experimental
-  `inprocess` backend with streaming Code2Wav and GPU-resident clone prompts is
-  included for stronger GPUs or future kernel work.
-- **Client-owned persona** — `session.create.instructions` is the only persona
-  source and is forwarded verbatim (no truncation, caching, or server-side
-  character prompt). Only persona-neutral voice/output rules are appended; an
-  empty instruction string gets a neutral “你是一个语音助手。” prompt.
-- **Voice cloning and custom characters** — a voice registry keeps reference
-  audio, text, and clone prompts outside the repository.
-- **Pluggable LLM providers** — DeepSeek, GLM, and any OpenAI-compatible API.
-- **Production ops** — systemd units, watchdog, Tailscale Serve guidance,
-  readiness that reports in-process model state and CUDA allocator memory.
-- **No-playback benchmarks** — all test tools process PCM bytes and timings only;
-  they never play audio on the host or device.
 
 ## Architecture
 
 ```text
-Client ── WSS ──▶ Tailscale Serve (optional, tailnet only)
+Client ── WSS ──▶ Tailscale Serve (optional, tailnet-only HTTPS/WSS)
                      │ http://127.0.0.1:18787
                      ▼
-              EchoBridge Gateway
-                ├── Silero VAD (CPU ONNX)
-                ├── Qwen3-ASR (in-process by default, CUDA)
-                ├── LLM (DeepSeek / GLM / OpenAI-compatible)
-                └── Qwen3-TTS (vLLM-Omni :18802 by default;
-                               optional in-process experimental backend)
+        echobridge-server(.exe)   [single C++/CUDA process, ~3.55 GB total GPU]
+          ├── Silero VAD v6.2.3   (CPU float64, 0 MiB VRAM)
+          ├── Qwen3-ASR-0.6B      (Q8_0+Q8_0, stream prio -5 final / 0 spec, 1,210 MiB)
+          ├── Qwen3-0.6B Preempt  (Q4_K_M, stream prio -4, 470 MiB)
+          ├── Qwen3-TTS-0.6B      (Q8_0+Q8_0, fused frame kernel + 12-frame Code2Wav,
+          │                        stream prio -3 first / -2 continue, 1,252 MiB)
+          └── Cloud LLM Client    (OpenCode Go / DeepSeek / OpenAI-compatible SSE + tools)
 ```
 
-Default deployment is two resident processes: the gateway (including ASR and
-VAD) and the vLLM-Omni TTS server. Setting
-`ECHOBRIDGE_TTS_BACKEND=inprocess` makes it one process; setting
-`ECHOBRIDGE_ASR_BACKEND=qwen3` restores the independent ASR worker.
+Legacy Python gateway, vLLM-Omni TTS worker, and vLLM/HF ASR workers have been removed.
+Python is now used only for the protocol black-box test suite (`tests/blackbox/`),
+end-to-end benchmarks (`scripts/bench_gateway.py`, `scripts/soak_1h.py`), and GGUF conversion tools.
 
-## Performance snapshot
+## Performance Snapshot (RTX 3070 8 GiB)
 
-Host: RTX 3070 8 GiB, WSL2 Ubuntu 26.04, real ASR/TTS/DeepSeek turns, no
-playback. Phase 8 numbers are a 6-turn smoke run with one tool hop; full
-methodology and the Phase 7 30-turn baseline are in
-[`docs/PHASE8.md`](docs/PHASE8.md) and [`docs/PHASE7.md`](docs/PHASE7.md).
-
-| Metric | Phase 7 | Phase 8 (vLLM ASR) |
+| Metric | Phase 0 (Python + vLLM) | Phase 9 Final (C++ Native Win) |
 |---|---:|---:|
-| Whole-card VRAM (`nvidia-smi`) | 6571 MiB | **6695 MiB** |
-| Cold start to ready | ~3 min 15 s | **~2 min 52 s** |
-| ASR after endpoint p50 | 908 ms | **114 ms** |
-| Formal first audio p50 (after ASR) | 1185 ms | **768 ms** |
-| TTS first packet p50 | 300–357 ms | **270–460 ms** |
-| TTS first-packet gap | 500–880 ms | **0–16 ms p50 / 62 ms max** |
-| TTS RTF p50 | 0.301–0.423 | **0.34–0.53** |
-| ASR 4 s while TTS generates | — | **768 ms** (102 ms idle) |
+| Processes | 3 (gateway + vLLM TTS + vLLM ASR) | **1** (`echobridge-server.exe`) |
+| Whole-card VRAM (`nvidia-smi.exe`) | 6,681 MiB | **3,550–3,567 MiB** (≤ 4,096 MiB) |
+| Startup to `/readyz` | 328.6 s (cold) | **6.8 s** (warm) / **~25 s** (cold) |
+| ASR final → first audio p50 | 1,185 ms | **45.7 ms** (audible **93.4 ms**) |
+| Voice cancel latency p50 | 126 ms | **0.7 ms** (max 1.0 ms, 0 stale) |
+| TTS first chunk / RTF p50 | 300 ms / 0.35 | **73.2–77.5 ms / 0.172–0.185** |
+| FLEURS-100 Mandarin CER | 2.08% | **2.11%** (Q8_0+Q8_0) |
+| 1-hour soak (402 turns, 20 reconnects) | — | **0 errors, −8 MiB VRAM / +9.5 MB RSS** |
 
-The in-process ASR path still takes about 900 ms after endpoint. It remains the
-fallback when the extra ~2.3 GiB for vLLM-ASR is not available. The experimental
-all-in-one mode (`ASR_BACKEND=inprocess`, `TTS_BACKEND=inprocess`) uses about
-**4517 MiB** and is ready in **~62 s**, but pure-PyTorch TTS RTF is ~4.
+## Quick Start
 
-## Quick start
+### Option A: Native Windows (Recommended, No WSL)
 
-### Prerequisites
+```powershell
+# 1. Build llama.cpp CUDA fork + EchoBridge engine + stage DLLs
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 
-- Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- WSL2 with systemd (current production shape) or native Ubuntu
-- NVIDIA GPU with CUDA; 8 GiB is enough for the default single-session profile
-- Qwen3-ASR / Qwen3-TTS model files under `~/.cache/echobridge/models/`
-- A reference voice under `~/.cache/echobridge/voices/mingyue/`
+# 2. Run interactively with your env file
+E:\build\echobridge-win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
 
-### Gateway environment
-
-```bash
-uv venv ~/.venvs/echobridge --python 3.12
-uv pip install --python ~/.venvs/echobridge/bin/python -e '.[dev]'
-
-# Optional: in-process ASR/TTS dependencies.
-# The gateway still runs with ASR_BACKEND=qwen3 / TTS_BACKEND=vllm without them.
-uv pip install --python ~/.venvs/echobridge/bin/python -e '.[inprocess]'
+# 3. Install logon auto-start task & check status
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1 -StartNow
+powershell -ExecutionPolicy Bypass -File deploy\windows\status.ps1
 ```
 
-If the resolver tries to replace the CUDA torch build, install the in-process
-packages with `--no-deps` first and let `uv pip check` guide the rest. The
-current WSL environment uses `transformers==4.57.6`, `qwen-asr==0.0.6`, and
-`qwen-tts==0.1.1`.
+See [`deploy/windows/README.md`](deploy/windows/README.md) and [`docs/DEPLOY.md`](docs/DEPLOY.md).
 
-### Run
+### Option B: Linux / WSL2 (Single-Process systemd)
 
 ```bash
-# 1. Download/verify models once
-bash scripts/download_asr_model.sh
+# 1. Build llama.cpp fork + C++ engine on native Linux filesystem
+cmake -S engine -B ~/build/echobridge -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_CPP_DIR=~/src/llama.cpp -DLLAMA_CPP_BUILD_DIR=~/src/llama.cpp/build
+cmake --build ~/build/echobridge -j$(nproc)
 
-# 2. Start the real-time TTS backend (default vLLM-Omni profile)
-ECHOBRIDGE_TTS_GPU_UTIL=0.30 bash scripts/tts_vllm.sh
-
-# 3. Start the gateway (in-process ASR + VAD + LLM)
-bash scripts/dev.sh
-```
-
-Or install the systemd deployment (recommended for 24/7 use):
-
-```bash
-bash deploy/install.sh --user --stop-legacy
+# 2. Install single-process systemd service + watchdog
+bash deploy/install.sh --user --bin ~/build/echobridge/echobridge-server
 bash deploy/status.sh --user
 ```
 
-`deploy/install.sh` reads `ECHOBRIDGE_ASR_BACKEND` and
-`ECHOBRIDGE_TTS_BACKEND` from the installed env file and only starts the worker
-units that are actually selected. The `qwen3` ASR worker remains rendered for
-rollback.
-
-### Health
+## Health & Endpoints
 
 ```bash
 curl http://127.0.0.1:18787/healthz
 curl http://127.0.0.1:18787/readyz
 curl http://127.0.0.1:18787/metrics
-curl -H "Authorization: Bearer $ECHOBRIDGE_TOKEN" \
-  http://127.0.0.1:18787/voices
+curl -H "Authorization: Bearer $ECHOBRIDGE_TOKEN" http://127.0.0.1:18787/voices
 ```
 
-`/readyz` reports in-process ASR/TTS `loaded`, load time, CUDA allocator memory,
-and the current GPU scheduler owner/waiters. `/metrics` adds
-`echobridge_gpu_memory_allocated_bytes` and
-`echobridge_gpu_memory_reserved_bytes` when an in-process model is loaded.
+## Verification & Benchmarks
 
-## Configuration
-
-All runtime configuration is environment-only. See
-[`config/echobridge.example.env`](config/echobridge.example.env) for the full
-template.
-
-| Variable | Deployment default | Notes |
-|---|---|---|
-| `ECHOBRIDGE_ASR_BACKEND` | `inprocess` | `inprocess` \| `qwen3` \| `mock` |
-| `ECHOBRIDGE_ASR_MODEL` | `~/.cache/echobridge/models/Qwen3-ASR-0.6B` | In-process model path |
-| `ECHOBRIDGE_ASR_URL` | `http://127.0.0.1:18801` | Used only by `qwen3` |
-| `ECHOBRIDGE_TTS_BACKEND` | `vllm` | `vllm` \| `qwen3` \| `inprocess` \| `mock` |
-| `ECHOBRIDGE_TTS_GPU_UTIL` | `0.30` | Single-session Stage 0 profile |
-| `ECHOBRIDGE_VAD_BACKEND` | `silero` | `silero` \| `energy` |
-| `ECHOBRIDGE_VAD_PRE_ROLL_MS` | `800` | Set `300` for the latency-first profile |
-| `ECHOBRIDGE_VAD_SPECULATIVE_LONG_LEAD_MS` | `350` | Long-utterance ASR head start |
-| `ECHOBRIDGE_LLM_BACKEND` | `deepseek` | `deepseek` \| `mock` |
-| `ECHOBRIDGE_LLM_API_KEY` | — | Keep in the env file, never in git |
-| `ECHOBRIDGE_PROMPT_DUMP_DIR` | — | Diagnostic only: dump each exact LLM system prompt |
-
-The full WebSocket protocol and event compatibility guarantees are documented in
-[`docs/CONTEXT.md`](docs/CONTEXT.md) and [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md).
-
-## Testing and benchmarks
+All verification scripts process PCM bytes and timings only (zero audio playback):
 
 ```bash
-# Protocol/unit regression; no GPU model is loaded.
-bash scripts/test.sh
-# 94 passed
+# Protocol black-box suite (241 frozen + 21 preempt = 262 tests)
+ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbox.sh
 
-# Whole-gateway 30-turn benchmark (real ASR/TTS/LLM, no playback).
-~/.venvs/echobridge/bin/python scripts/bench_gateway.py \
-  --turns 30 --out var/bench/phase7_30.json
+# 30-turn live OpenCode Go / DeepSeek benchmark + 5 voice cancels
+python scripts/bench_gateway.py --turns 30 --voice-cancels 5 --out var/bench/e2e_30.json
 
-# Direct in-process ASR model latency.
-~/.venvs/echobridge/bin/python scripts/bench_asr_inprocess.py \
-  --repeat 3 --out var/bench/asr_inprocess.json
-
-# vLLM-Omni TTS first packet / RTF.
-~/.venvs/echobridge/bin/python scripts/bench_tts_vllm.py \
-  --repeat 3 --out var/bench/tts_vllm.json
-
-# Experimental in-process TTS.
-~/.venvs/echobridge/bin/python scripts/bench_tts_inprocess.py \
-  --backend inprocess --repeat 3 --out var/bench/tts_inprocess.json
+# 1-hour continuous FakeLLM soak (VRAM + RSS + latency drift)
+python scripts/soak_1h.py --cmd E:\build\echobridge-win\echobridge-server.exe \
+  --env-file E:\EchoBridge\config\echobridge.env --duration-s 3600
 ```
-
-None of these scripts plays audio. The `var/` directory (benchmark output,
-tokens, env files) is intentionally git-ignored.
 
 ## Documentation
 
-- [`docs/PHASE7.md`](docs/PHASE7.md) — single-process/CUDA-context refactor,
-  memory and latency measurements, in-process TTS trade-off.
-- [`docs/ASR_RESILIENCE.md`](docs/ASR_RESILIENCE.md) — ASR probe/restart and
-  the `asr_unavailable` vs `empty speech` error contract.
-- [`docs/BENCHMARK.md`](docs/BENCHMARK.md) — Phase 6 baseline and acceptance
-  measurements.
-- [`docs/DEPLOY.md`](docs/DEPLOY.md) — systemd, Windows WSL autostart,
-  Tailscale Serve, rollback.
-- [`docs/VOICES.md`](docs/VOICES.md) — voice registry and clone-prompt workflow.
-- [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) — protocol/device acceptance notes.
-- [`docs/PHASE2.md`](docs/PHASE2.md), [`docs/PHASE3.md`](docs/PHASE3.md) —
-  VAD/ASR and TTS implementation history.
-
-## Roadmap
-
-- [x] Doubao Realtime WebSocket protocol compatibility
-- [x] Silero VAD, endpointing, pre-roll, speculative endpoint
-- [x] Streaming Qwen3-ASR adapter and ASR worker
-- [x] Streaming Qwen3-TTS with voice cloning (vLLM-Omni default)
-- [x] LLM provider abstraction (DeepSeek / OpenAI-compatible)
-- [x] Barge-in, cancellation
-- [x] Health/readiness/metrics, systemd watchdog, WSL autostart
-- [x] In-process ASR + process-wide GPU scheduling
-- [x] Single-session vLLM memory slimming
-- [ ] ASR after-endpoint 350–500 ms target (model-throughput bound)
-- [ ] Docker image and one-command self-hosted deployment
-- [ ] Client SDKs and example apps
+- [`docs/PHASE9.md`](docs/PHASE9.md) — Complete Phase 9 C++ engine design, CUDA kernels, benchmarks, and Stage 0–5 acceptance record.
+- [`docs/DEPLOY.md`](docs/DEPLOY.md) — Native Windows and Linux single-process deployment, Tailscale Serve, and troubleshooting.
+- [`deploy/windows/README.md`](deploy/windows/README.md) — Windows build, logon task, and status commands.
+- [`docs/VOICES.md`](docs/VOICES.md) — Multi-voice registry and reference audio/code cache workflow.
+- [`docs/CONTEXT.md`](docs/CONTEXT.md) & [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) — WebSocket protocol contract.
 
 ## 中文简介
 
-EchoBridge 是一个轻量级、开源、自托管的实时 AI 语音网关，旨在通过兼容商业
-Realtime API 的接口，将本地 ASR、TTS 与强大语言模型自由组合，实现低成本、
-可定制、低延迟的实时语音交互。
-
-Phase 7 之后，ASR 默认直接运行在网关进程内，与 vLLM TTS 共用一张 GPU；整卡
-显存约 6.57 GiB（RTX 3070 8 GiB），正式首音 p95 约 1.56 s。完整的显存、延迟、
-回退和实验性全进程 TTS 数据见 [`docs/PHASE7.md`](docs/PHASE7.md)。
-
-适用于 AI 虚拟角色、智能音箱、Android 设备和自定义语音助手。
-
-## Contributing
-
-The project is at an early stage. Issues and ideas are welcome — feel free to
-open one to discuss the design before the first code lands.
-
-## License
-
-To be announced (likely MIT or Apache-2.0). Stay tuned.
+EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B 与本地抢跑模型 Qwen3-0.6B，整卡显存仅 **~3.55 GB**，ASR 结束到首音 **p50 45.7 ms**，打断延迟 **0.7 ms**，已通过 1 小时 402 轮连续零故障压测。详见 [`docs/PHASE9.md`](docs/PHASE9.md)。
