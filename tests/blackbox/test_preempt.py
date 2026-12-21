@@ -118,7 +118,7 @@ def strip_note(last_user_text: str) -> str:
 
 
 def assert_phrase_structural(phrase: str) -> str:
-    """Assert S0-S3 structural validity + precondition cp_len(core(P)) <= 6."""
+    """Assert S0-S3 structural validity (kPhraseMaxChars = 12)."""
     assert phrase, "expected non-empty phrase P"
     assert phrase.endswith("，"), f"phrase must end with '，': {phrase!r}"
     core = phrase[:-1]
@@ -126,7 +126,6 @@ def assert_phrase_structural(phrase: str) -> str:
     assert len(folded) >= 2, f"S1/S3 violated: {phrase!r}"
     assert len(core) <= 12, f"S2 violated: {phrase!r}"
     assert not all(c in INTERJECTIONS for c in folded), f"S3 interjection-only: {phrase!r}"
-    assert len(core) <= 6, f"precondition cp_len(core(P)) <= 6 violated: {phrase!r} ({len(core)} cp)"
     return core
 
 
@@ -235,7 +234,7 @@ def preempt_gw(start_gateway):
 
 
 def test_readyz_reports_preempt(preempt_gw):
-    """#1: /readyz workers.preempt shape and 0 < vram_mb <= 750."""
+    """#1: /readyz workers.preempt shape and 0 < vram_mb <= 1600 (covers 0.6B and 1.7B Q4_K_M)."""
     r = preempt_gw.get("/readyz", timeout=3.0)
     assert r.status_code == 200
     body = r.json()
@@ -244,7 +243,37 @@ def test_readyz_reports_preempt(preempt_gw):
     assert p["ok"] is True
     assert p["state"] == "loaded"
     assert isinstance(p["model"], str) and p["model"]
-    assert isinstance(p["vram_mb"], int) and 0 < p["vram_mb"] <= 750, p
+    assert isinstance(p["vram_mb"], int) and 0 < p["vram_mb"] <= 1600, p
+
+
+@pytest.mark.asyncio
+async def test_custom_preempt_system_prompt(preempt_gw, fake_llm):
+    """Client-supplied extension.preempt.system_prompt overrides the built-in neutral prompt."""
+    custom_prompt = (
+        "不管用户说什么，你都必须只输出固定四个字并以中文逗号结尾：小鲸鱼来，\n"
+        "用户：明天天气怎么样？\n"
+        "你：小鲸鱼来，\n"
+        "用户：你好呀。\n"
+        "你：小鲸鱼来，"
+    )
+    ws = await Ws.connect(preempt_gw)
+    try:
+        await ws.session_create(extension={"preempt": {"system_prompt": custom_prompt}})
+        captured: dict[str, str] = {}
+
+        def fn(req: RecordedRequest) -> Reply:
+            p = oracle_phrase(req.last_user_text())
+            captured["p"] = p
+            assert_phrase_structural(p)
+            return Reply(text="我现在就帮你看看。")
+
+        fake_llm.respond(fn)
+        _, _, end, evs, _ = await run_voice_turn(ws, WEATHER)
+        assert end.data.get("status") == "completed"
+        assert captured.get("p") == "小鲸鱼来，", captured
+        assert of(evs, TEXT_DONE)[0].data["text"].startswith("小鲸鱼来，")
+    finally:
+        await ws.close()
 
 
 @pytest.mark.asyncio

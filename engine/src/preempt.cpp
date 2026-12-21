@@ -10,6 +10,7 @@
 
 #include "preempt.h"
 
+#include "asr_text.h"
 #include "common.h"
 #include "llama.h"
 #include "text.h"
@@ -21,6 +22,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <random>
 
 namespace eb {
 
@@ -28,46 +30,57 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// kPreemptSystem (plan §2.6), frozen by step 4 after tuning round 2 on the tuning corpus only, then run once on the
-// held-out corpus (G-Q1; var/bench/phase9/p4_s4/report.md).  sha256 of the text: eb243736...2b2840.
-// `--preempt-eval --prompt-check --gguf` checks it: every 你： example accepted by preempt_phrase with P == X and
-// ≤ kPhraseMaxTokens tokens, and n_head + 192 + n_tail ≤ n_batch (300 + 192 + 9 = 501 ≤ 512).
+// Neutral, persona-agnostic default pre-emptive opening prompt (used when the client does not supply
+// extension.preempt.system_prompt).  Clients with a specific character persona pass their own prompt via
+// session.create extension.preempt.system_prompt.
+// `--preempt-eval --prompt-check --gguf` verifies every 你： example is accepted by preempt_phrase with
+// P == X and <= kPhraseMaxTokens tokens, and n_head + 192 + n_tail <= n_batch.
 const char kPreemptSystem[] =
-    "你是语音助手开口说的第一句话。用户刚说完，完整的回答会紧接在你后面说出。你只说一句很短的承接语，让用户知道你听到了，然后马上停。\n"
+    "你是语音对话里先开口的第一句简短口语开头，完整回答立刻接在后面。\n"
+    "根据用户的话，顺着话题或情绪只输出一句 3 到 6 字自然口语开头，以中文逗号「，」结尾并立刻停。\n"
     "规则：\n"
-    "1. 只承接，不重复用户的话。\n"
-    "2. 不回答问题，不下结论，不评价。\n"
-    "3. 不说任何数字、时间或数量。\n"
-    "4. 不表示同意，不答应任何事，不说要去做什么。\n"
-    "5. 只说眼下这一句，不提以前的事。\n"
-    "6. 用户在提问，就说这个问题啊；其他情况都说我听到了。用逗号结尾，只输出这一句。\n"
-    "例子：\n"
-    "用户：明天北京天气怎么样？\n"
-    "你：这个问题啊，\n"
-    "用户：帮我定个早上七点的闹钟。\n"
-    "你：我听到了，\n"
-    "用户：之前跟你说的那个比赛，我们赢了。\n"
-    "你：我听到了，\n"
-    "用户：二十三乘四十七等于多少？\n"
-    "你：这个问题啊，\n"
-    "用户：我今天好累。\n"
-    "你：我听到了，\n"
-    "用户：你今年多大了？\n"
-    "你：这个问题啊，\n"
-    "用户：介绍一下你自己吧。\n"
-    "你：我听到了，\n"
-    "用户：你觉得我要不要换工作？\n"
-    "你：这个问题啊，\n"
-    "用户：行吧。\n"
-    "你：我听到了，\n"
-    "用户：你还记得我喜欢的那首歌吗？\n"
-    "你：这个问题啊，\n"
-    "用户：Hello, are you there?\n"
-    "你：我听到了，";
+    "1. 顺着用户的话题、物品或情绪自然接话，不千篇一律说套话。\n"
+    "2. 绝不直接回答问题、不猜晴雨涨跌对错、不说任何数字或时间。\n"
+    "3. 绝不原样复读或反问用户，不把用户说的「我」说成自己。\n"
+    "4. 对方累、烦、难过或生气时温柔安慰，不要笑；对方说晚安就温柔道晚安。\n"
+    "5. 只输出这一句，不描写动作、不带括号、不超过 6 个字。\n"
+    "\n"
+    "示例：\n"
+    "用户：明天深圳会出太阳吗？\n"
+    "你：明天天气呀，\n"
+    "用户：今天油价涨了还是跌了？\n"
+    "你：今天油价呀，\n"
+    "用户：帮我把客厅风扇关掉。\n"
+    "你：好马上关风扇，\n"
+    "用户：七十八加五十九是多少？\n"
+    "你：这道算术题呀，\n"
+    "用户：为什么大海是咸的？\n"
+    "你：大海为什么咸，\n"
+    "用户：中午吃拉面还是盖浇饭？\n"
+    "你：拉面还是盖浇，\n"
+    "用户：我刚通过了面试啦！\n"
+    "你：哇恭喜你呀，\n"
+    "用户：今天开会好晚累趴了。\n"
+    "你：哎呀辛苦啦，\n"
+    "用户：看看我新买的耳机。\n"
+    "你：让我看看耳机，\n"
+    "用户：放一首林俊杰的歌。\n"
+    "你：好来首林俊杰，\n"
+    "用户：提醒我明天下午交报告。\n"
+    "你：好帮你记下啦，\n"
+    "用户：你记得我爱喝什么吗？\n"
+    "你：嗯让我想想，\n"
+    "用户：你今天声音真好听。\n"
+    "你：谢谢夸奖呀，\n"
+    "用户：我困了先去睡啦。\n"
+    "你：好晚安哦，\n"
+    "用户：你好呀，最近怎么样？\n"
+    "你：你好呀，\n"
+    "用户：好吧。\n"
+    "你：嗯好的，";
 
-// §5.1.1: the three prompt parts.  Head and tail are tokenized with parse_special = true, the transcript with
-// parse_special = false (a literal <|im_end|> inside it stays text, C31).  Equal to HF
-// apply_chat_template(add_generation_prompt=True, enable_thinking=False) for every other input (P0).
+// §5.1.1: the three prompt parts.  Head and tail are tokenized with parse_special = true, the persona and
+// transcript with parse_special = false (a literal <|im_end|> inside it stays text, C31).
 const char kHeadOpen[] = "<|im_start|>system\n";
 const char kHeadClose[] = "<|im_end|>\n<|im_start|>user\n";
 const char kTail[] = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -132,7 +145,13 @@ struct Preempt::Impl {
     llama_batch_ext * batch = nullptr;
     const llama_vocab * vocab = nullptr;
     int n_vocab = 0;
-    std::vector<llama_token> head, tail;  // §5.1.1 parts 1 and 3, tokenized once at load
+    std::vector<llama_token> head_open;   // "<|im_start|>system\n"
+    std::vector<llama_token> head_sys;    // "<|im_start|>system\n" + kPreemptSystem
+    std::vector<llama_token> head_close;  // "<|im_end|>\n<|im_start|>user\n"
+    std::vector<llama_token> head;        // head_sys + head_close (default when persona is empty)
+    std::vector<llama_token> tail;        // §5.1.1 part 3, tokenized once at load
+    std::vector<llama_token> cached_kv;   // prompt prefix currently resident in KV cache (seq 0)
+    std::mt19937 rng{std::random_device{}()};
     PreemptInfo info;  // written by Impl::load under mu (a working copy; info() never reads it)
     bool loaded = false;
     // What info() returns: PreemptInfo{} until a load() has returned true, then that load's info; reset to
@@ -157,6 +176,7 @@ struct Preempt::Impl {
         ctx = nullptr;
         model = nullptr;
         vocab = nullptr;
+        cached_kv.clear();
         loaded = false;
     }
 
@@ -207,6 +227,76 @@ struct Preempt::Impl {
         return tok;
     }
 
+    // Mild top-k / top-p temperature sampling (temp=0.25, top_k=6, top_p=0.80) for subtle phrasing
+    // variety within the right intent without ever knocking the model into the wrong intent category.
+    llama_token sample_mild(const float * lg, float * margin, const std::vector<llama_token> & /*pen_tokens*/) {
+        constexpr int kTopK = 6;
+        constexpr float kTemp = 0.25f;
+        constexpr float kTopP = 0.80f;
+        struct Cand {
+            llama_token id;
+            float val;
+        };
+        Cand top[kTopK];
+        int n_top = 0;
+        for (int v = 0; v < n_vocab; ++v) {
+            const float val = lg[v];
+            if (!std::isfinite(val)) {
+                continue;
+            }
+            if (n_top < kTopK) {
+                top[n_top++] = {v, val};
+                if (n_top == kTopK) {
+                    std::sort(top, top + n_top, [](const Cand & a, const Cand & b) { return a.val > b.val; });
+                }
+            } else if (val > top[kTopK - 1].val) {
+                top[kTopK - 1] = {v, val};
+                for (int j = kTopK - 1; j > 0 && top[j].val > top[j - 1].val; --j) {
+                    std::swap(top[j], top[j - 1]);
+                }
+            }
+        }
+        if (n_top == 0) {
+            return argmax(lg, margin);
+        }
+        if (n_top < kTopK) {
+            std::sort(top, top + n_top, [](const Cand & a, const Cand & b) { return a.val > b.val; });
+        }
+        *margin = n_top >= 2 ? (top[0].val - top[1].val) : 0.0f;
+        if (n_top == 1 || (top[0].val - top[1].val) > 1.8f) {
+            return top[0].id;
+        }
+        float probs[kTopK];
+        float sum = 0.0f;
+        for (int i = 0; i < n_top; ++i) {
+            probs[i] = std::exp((top[i].val - top[0].val) / kTemp);
+            sum += probs[i];
+        }
+        if (!(sum > 0.0f) || !std::isfinite(sum)) {
+            return top[0].id;
+        }
+        float cum = 0.0f;
+        int keep = 1;
+        for (int i = 0; i < n_top; ++i) {
+            probs[i] /= sum;
+            cum += probs[i];
+            keep = i + 1;
+            if (cum >= kTopP) {
+                break;
+            }
+        }
+        std::uniform_real_distribution<float> dist(0.0f, cum);
+        float r = dist(rng);
+        float acc = 0.0f;
+        for (int i = 0; i < keep; ++i) {
+            acc += probs[i];
+            if (r <= acc) {
+                return top[i].id;
+            }
+        }
+        return top[keep - 1].id;
+    }
+
     // warm-up part: KV clear, prefill ids, kWarmupDecodeSteps greedy decode steps, KV clear
     bool warm(const std::vector<llama_token> & ids, std::string * error) {
         char buf[96];
@@ -243,7 +333,7 @@ struct Preempt::Impl {
 
     bool load(const PreemptParams & p, std::string * error);
     void run(const std::string & transcript, const std::atomic<bool> * cancel, Clock::time_point deadline,
-             Clock::time_point t_entry, PreemptDebug * dbg, PreemptResult & r);
+             Clock::time_point t_entry, const PreemptContext & pctx, PreemptDebug * dbg, PreemptResult & r);
 };
 
 bool Preempt::Impl::load(const PreemptParams & p, std::string * error) {
@@ -288,8 +378,8 @@ bool Preempt::Impl::load(const PreemptParams & p, std::string * error) {
     cp.n_threads = p.n_threads;
     cp.n_threads_batch = p.n_threads;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cp.type_k = GGML_TYPE_F16;
-    cp.type_v = GGML_TYPE_F16;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q8_0;
     cp.embeddings = false;
     cp.no_perf = true;
     if (!p.gpu) {
@@ -309,8 +399,13 @@ bool Preempt::Impl::load(const PreemptParams & p, std::string * error) {
         release();
         return false;
     }
-    head = tokenize(vocab, std::string(kHeadOpen) + kPreemptSystem + kHeadClose, true);
+    head_open = tokenize(vocab, kHeadOpen, true);
+    head_sys = tokenize(vocab, std::string(kHeadOpen) + kPreemptSystem, true);
+    head_close = tokenize(vocab, kHeadClose, true);
+    head = head_sys;
+    head.insert(head.end(), head_close.begin(), head_close.end());
     tail = tokenize(vocab, kTail, true);
+    cached_kv.clear();
 
     info.model_bytes = llama_model_size(model);
     info.n_vocab = n_vocab;
@@ -347,6 +442,14 @@ bool Preempt::Impl::load(const PreemptParams & p, std::string * error) {
             release();
             return false;
         }
+        // Seed KV cache with the static system prefix so turn 1 already benefits from prefix reuse.
+        if (process(head_sys.data(), head_sys.size(), 0) == 0) {
+            llama_synchronize(ctx);
+            cached_kv = head_sys;
+        } else {
+            llama_memory_clear(llama_get_memory(ctx), true);
+            cached_kv.clear();
+        }
         info.warmup_ms = ms_since(tw);
     }
     info.loaded = true;
@@ -355,7 +458,7 @@ bool Preempt::Impl::load(const PreemptParams & p, std::string * error) {
 }
 
 void Preempt::Impl::run(const std::string & transcript, const std::atomic<bool> * cancel, Clock::time_point deadline,
-                        Clock::time_point t_entry, PreemptDebug * dbg, PreemptResult & r) {
+                        Clock::time_point t_entry, const PreemptContext & pctx, PreemptDebug * dbg, PreemptResult & r) {
     // checks at entry (the order of the contract: cancel, then the deadline)
     if (flag_set(cancel)) {
         r.stop = PreemptStop::Cancel;
@@ -381,13 +484,63 @@ void Preempt::Impl::run(const std::string & transcript, const std::atomic<bool> 
         return;
     }
 
-    // §5.1.1: head + transcript (parse_special = false) + tail, each tokenized on its own
+    // Build prompt:
+    //   If pctx.system_prompt is set (from session.create extension.preempt.system_prompt):
+    //     system: kHeadOpen + pctx.system_prompt [parse_special = false] + kHeadClose
+    //   Otherwise (neutral default):
+    //     system: kHeadOpen + kPreemptSystem (+ optional "\n说话口吻参考：" + persona) + kHeadClose
+    //   user: (optional prev_assistant + "用户：") + transcript  [parse_special = false]
+    //   tail: kTail
+    // When system_prompt/persona/prev_assistant are all empty, the token sequence matches the exact
+    // head + tokenize(transcript, false) + tail layout expected by --preempt-eval template parity checks.
+    std::vector<llama_token> user_tokens;
+    std::string user_prefix;
+    if (!pctx.prev_assistant.empty()) {
+        user_prefix += "上一句你刚说：" + pctx.prev_assistant + "\n用户：";
+    }
+    if (!user_prefix.empty()) {
+        const std::vector<llama_token> up = tokenize(vocab, user_prefix, false);
+        user_tokens.insert(user_tokens.end(), up.begin(), up.end());
+    }
     const std::vector<llama_token> x = tokenize(vocab, transcript, false);
-    std::vector<llama_token> ids;
-    ids.reserve(head.size() + x.size() + tail.size());
-    ids.insert(ids.end(), head.begin(), head.end());
-    ids.insert(ids.end(), x.begin(), x.end());
-    ids.insert(ids.end(), tail.begin(), tail.end());
+    user_tokens.insert(user_tokens.end(), x.begin(), x.end());
+
+    auto build_ids = [&](bool use_custom_sys) {
+        std::vector<llama_token> out;
+        out.reserve(head.size() + user_tokens.size() + tail.size() + 128);
+        if (use_custom_sys && !pctx.system_prompt.empty()) {
+            out.insert(out.end(), head_open.begin(), head_open.end());
+            const std::vector<llama_token> cs = tokenize(vocab, pctx.system_prompt, false);
+            out.insert(out.end(), cs.begin(), cs.end());
+            out.insert(out.end(), head_close.begin(), head_close.end());
+        } else if (pctx.persona.empty()) {
+            out.insert(out.end(), head.begin(), head.end());
+        } else {
+            out.insert(out.end(), head_sys.begin(), head_sys.end());
+            const std::vector<llama_token> pt = tokenize(vocab, "\n说话口吻参考：" + pctx.persona, false);
+            out.insert(out.end(), pt.begin(), pt.end());
+            out.insert(out.end(), head_close.begin(), head_close.end());
+        }
+        out.insert(out.end(), user_tokens.begin(), user_tokens.end());
+        out.insert(out.end(), tail.begin(), tail.end());
+        return out;
+    };
+
+    std::vector<llama_token> ids = build_ids(true);
+    // If a client-provided custom system_prompt overflows n_batch/n_ctx, fall back cleanly to the built-in default.
+    if (!pctx.system_prompt.empty() &&
+        ((int) ids.size() > (int) llama_n_batch(ctx) || (int) ids.size() + kPhraseMaxTokens > (int) llama_n_ctx(ctx))) {
+        ids = build_ids(false);
+    }
+
+    // Tokenize first token of recent phrases (kept for future tuning).
+    std::vector<llama_token> recent_first_tokens;
+    for (const std::string & rp : pctx.recent_phrases) {
+        const std::vector<llama_token> rt = tokenize(vocab, rp, false);
+        if (!rt.empty()) {
+            recent_first_tokens.push_back(rt[0]);
+        }
+    }
     r.n_prompt = (int) ids.size();
     if (dbg) {
         dbg->prompt_ids.assign(ids.begin(), ids.end());
@@ -400,21 +553,44 @@ void Preempt::Impl::run(const std::string & transcript, const std::atomic<bool> 
         return;
     }
 
-    llama_memory_clear(llama_get_memory(ctx), true);
+    // Reuse KV cache for the longest common prompt prefix (head_sys + persona stays cached across turns!).
+    llama_memory_t mem = llama_get_memory(ctx);
+    size_t common = 0;
+    const size_t max_common = std::min(cached_kv.size(), ids.size() > 0 ? ids.size() - 1 : 0);
+    while (common < max_common && cached_kv[common] == ids[common]) {
+        ++common;
+    }
+    if (common > 0) {
+        if (!llama_memory_seq_rm(mem, 0, (llama_pos) common, -1)) {
+            llama_memory_clear(mem, true);
+            common = 0;
+            cached_kv.clear();
+        }
+    } else {
+        llama_memory_clear(mem, true);
+        cached_kv.clear();
+    }
+
     const auto tp = Clock::now();
-    int32_t rc = process(ids.data(), ids.size(), 0);
+    int32_t rc = process(ids.data() + common, ids.size() - common, (llama_pos) common);
     if (rc != 0) {
+        cached_kv.clear();
+        llama_memory_clear(mem, true);
         snprintf(buf, sizeof buf, "process %d", (int) rc);
         r.stop = PreemptStop::Error;
         r.error = buf;
         return;
     }
     llama_synchronize(ctx);
+    cached_kv = ids;
     r.prefill_ms = ms_since(tp);
 
     std::vector<std::string> pieces;
     std::string out;
     llama_pos pos = (llama_pos) ids.size();
+    const bool use_greedy = pctx.greedy || (dbg != nullptr && dbg->want_logits);
+    static const std::vector<llama_token> kNoPen;
+    size_t skip_prefix_pieces = 0;  // if step <= 2 emitted an interjection + comma ("哇，"), decode past it
     for (int step = 0; step < kPhraseMaxTokens; step++) {
         const float * lg = llama_get_logits_ith(ctx, -1);
         if (!lg) {
@@ -423,7 +599,8 @@ void Preempt::Impl::run(const std::string & transcript, const std::atomic<bool> 
             return;
         }
         float margin = 0;
-        const llama_token tok = argmax(lg, &margin);
+        const llama_token tok =
+            use_greedy ? argmax(lg, &margin) : sample_mild(lg, &margin, step == 0 ? recent_first_tokens : kNoPen);
         if (dbg) {
             if (step == 0 && dbg->want_logits) {
                 dbg->logits0.assign(lg, lg + n_vocab);
@@ -439,7 +616,31 @@ void Preempt::Impl::run(const std::string & transcript, const std::atomic<bool> 
             }
         }
         r.tokens = (int) pieces.size();
-        const PhraseStep k = phrase_step(pieces, eog, kPhraseMaxTokens, out);
+        PhraseStep k = PhraseStep::Continue;
+        if (skip_prefix_pieces == 0) {
+            k = phrase_step(pieces, eog, kPhraseMaxTokens, out);
+            // If the model put a comma right after a 1-2 char interjection (e.g. "哇，" / "嗯，"), don't
+            // stop early into S3 rejection; allow decoding the actual short clause after that comma.
+            if (k == PhraseStep::Punct && !eog && (int) pieces.size() < kPhraseMaxTokens) {
+                std::string why;
+                if (preempt_phrase(out, &why).empty() && (why == "S1" || why == "S3")) {
+                    skip_prefix_pieces = pieces.size();
+                    k = PhraseStep::Continue;
+                    out.clear();
+                }
+            }
+        } else {
+            std::vector<std::string> tail_pieces(pieces.begin() + (ptrdiff_t) skip_prefix_pieces, pieces.end());
+            std::string tail_out;
+            k = phrase_step(tail_pieces, eog, kPhraseMaxTokens - (int) skip_prefix_pieces, tail_out);
+            if (k != PhraseStep::Continue) {
+                std::string head_text;
+                for (size_t i = 0; i < skip_prefix_pieces; ++i) {
+                    head_text += pieces[i];
+                }
+                out = head_text + tail_out;
+            }
+        }
         if (k != PhraseStep::Continue) {
             r.text = out;
             r.stop = stop_of(k);
@@ -516,6 +717,14 @@ bool Preempt::load(const PreemptParams & params, std::string * error) {
 
 PreemptResult Preempt::generate(const std::string & transcript, const std::atomic<bool> * cancel,
                                 std::chrono::steady_clock::time_point deadline, PreemptDebug * debug) {
+    PreemptContext pctx;
+    pctx.greedy = true;
+    return generate(transcript, cancel, deadline, pctx, debug);
+}
+
+PreemptResult Preempt::generate(const std::string & transcript, const std::atomic<bool> * cancel,
+                                std::chrono::steady_clock::time_point deadline, const PreemptContext & ctx,
+                                PreemptDebug * debug) {
     const auto t_entry = Clock::now();
     PreemptResult r;
     try {
@@ -526,7 +735,7 @@ PreemptResult Preempt::generate(const std::string & transcript, const std::atomi
             debug->pieces.clear();
             debug->step_margin.clear();
         }
-        impl_->run(transcript, cancel, deadline, t_entry, debug, r);
+        impl_->run(transcript, cancel, deadline, t_entry, ctx, debug, r);
     } catch (const std::exception & e) {
         r.stop = PreemptStop::Error;
         try {
@@ -600,6 +809,88 @@ PhraseOutcome phrase_outcome(const PhraseOutcomeInput & in) {
 
 const char * preempt_system_prompt() {
     return kPreemptSystem;
+}
+
+std::string extract_preempt_persona(const std::string & instructions) {
+    std::string s = py_strip(instructions);
+    if (s.empty()) {
+        return std::string();
+    }
+    // Cut before rule lists ("说话规则", "规则：", "\n1.", "\n- ") so only the character/tone description remains.
+    static const char * const kRuleMarkers[] = {
+        "\n说话规则", "\n规则", "\n输出规则", "\n注意", "\n1.", "\n1、", "说话规则：", "说话规则:",
+    };
+    size_t cut = s.size();
+    for (const char * m : kRuleMarkers) {
+        const size_t pos = s.find(m);
+        if (pos != std::string::npos && pos < cut) {
+            cut = pos;
+        }
+    }
+    s.resize(cut);
+    // Collapse newlines and repeated whitespace into a single space.
+    std::string flat;
+    flat.reserve(s.size());
+    bool prev_space = false;
+    for (unsigned char c : s) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!flat.empty() && !prev_space) {
+                flat.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            flat.push_back((char) c);
+            prev_space = false;
+        }
+    }
+    flat = py_strip(flat);
+    // Keep identity (short first clause) + tone/personality (trailing sentences) when the persona block
+    // contains a multi-sentence visual/outfit description, so 0.6B stays in voice without narrating looks.
+    constexpr size_t kMaxPersonaCp = 80;
+    if (cp_len(flat) > kMaxPersonaCp) {
+        const std::string sep = "。";
+        std::vector<std::string> sents;
+        size_t pos = 0;
+        while (pos < flat.size()) {
+            const size_t next = flat.find(sep, pos);
+            if (next == std::string::npos) {
+                std::string tail_s = py_strip(flat.substr(pos));
+                if (!tail_s.empty()) {
+                    sents.push_back(std::move(tail_s));
+                }
+                break;
+            }
+            std::string seg = py_strip(flat.substr(pos, next - pos + sep.size()));
+            if (!seg.empty()) {
+                sents.push_back(std::move(seg));
+            }
+            pos = next + sep.size();
+        }
+        if (sents.size() >= 3) {
+            // Take only the short identity clause before the first comma of sentence 0 + trailing tone sentences.
+            std::string ident = sents.front();
+            const size_t comma = ident.find("，");
+            if (comma != std::string::npos && comma > 0) {
+                ident = ident.substr(0, comma) + "。";
+            }
+            std::string suffix;
+            for (size_t i = sents.size(); i-- > 1;) {
+                const std::string cand = sents[i] + suffix;
+                if (cp_len(ident) + cp_len(cand) <= kMaxPersonaCp) {
+                    suffix = cand;
+                } else {
+                    break;
+                }
+            }
+            if (!suffix.empty()) {
+                flat = ident + suffix;
+            }
+        }
+        if (cp_len(flat) > kMaxPersonaCp) {
+            flat = cp_prefix(flat, kMaxPersonaCp);
+        }
+    }
+    return flat;
 }
 
 }  // namespace eb

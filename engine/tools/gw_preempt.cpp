@@ -451,7 +451,7 @@ int prompt_check_main(const std::string & gguf) {
 
 int eval_main(int argc, char ** argv) {
     std::string corpus, gguf, out_path, emit_dir, instructions_file, logits_dir;
-    bool cpu = false, prompt_check = false, outcome_check = false;
+    bool cpu = false, prompt_check = false, outcome_check = false, sample = false;
     int top_k = 20, deadline_ms = -1, threads = PreemptParams{}.n_threads;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -465,6 +465,8 @@ int eval_main(int argc, char ** argv) {
                 prompt_check = true;
             } else if (a == "--outcome-check") {
                 outcome_check = true;
+            } else if (a == "--sample") {
+                sample = true;
             } else if (a == "--gguf" && (v = next())) {
                 gguf = v;
             } else if (a == "--cpu") {
@@ -508,8 +510,7 @@ int eval_main(int argc, char ** argv) {
         }
         return prompt_check_main(gguf);
     }
-    if (corpus.empty() || gguf.empty() || top_k < 0 || threads < 1 || deadline_ms < -1 ||
-        (!instructions_file.empty() && emit_dir.empty())) {
+    if (corpus.empty() || gguf.empty() || top_k < 0 || threads < 1 || deadline_ms < -1) {
         eval_usage();
         return 2;
     }
@@ -572,14 +573,20 @@ int eval_main(int argc, char ** argv) {
     const bool want_logits = top_k > 0 || !logits_dir.empty();
     std::map<std::string, int> by_stop, by_verdict;
     Json by_category = Json::object();
+    const std::string persona = extract_preempt_persona(instructions);
+    std::vector<std::string> recent_phrases;
     std::vector<double> gen_v, prefill_v, decode_v;
     int errors = 0, mismatched_template = 0, emitted = 0, special_lines = 0;
     for (const CorpusLine & c : lines) {
         PreemptDebug dbg;
-        dbg.want_logits = want_logits;
+        dbg.want_logits = want_logits && !sample;
         const auto deadline = deadline_ms >= 0 ? Clock::now() + std::chrono::milliseconds(deadline_ms)
                                                : Clock::time_point::max();
-        const PreemptResult r = pre.generate(c.text, nullptr, deadline, &dbg);
+        PreemptContext pctx;
+        pctx.persona = persona;
+        pctx.recent_phrases = recent_phrases;
+        pctx.greedy = !sample;
+        const PreemptResult r = pre.generate(c.text, nullptr, deadline, pctx, &dbg);
         std::string phrase, why;
         Json why_j = nullptr;
         std::string verdict = "not_validated";
@@ -587,6 +594,12 @@ int eval_main(int argc, char ** argv) {
             phrase = preempt_phrase(r.text, &why);
             why_j = why;
             verdict = why.empty() ? "accept" : "reject:" + why;
+            if (!phrase.empty() && !persona.empty()) {
+                recent_phrases.push_back(phrase);
+                if (recent_phrases.size() > 2) {
+                    recent_phrases.erase(recent_phrases.begin());
+                }
+            }
         }
         // the transcript span of prompt_ids: between the tool's own head and tail ids (§5.1.1)
         Json n_special = nullptr;

@@ -692,6 +692,15 @@ void Session::on_session_create_locked(const Json & ev) {
     EB_LOGI(kTag, "session instructions chars=%zu bytes=%zu sha256=%s empty=%d", fp.chars, fp.bytes,
             fp.sha256_8.c_str(), py_strip(instructions).empty() ? 1 : 0);
     system_prompt_ = build_system_prompt(instructions);
+    preempt_persona_ = extract_preempt_persona(instructions);
+    preempt_system_prompt_.clear();
+    if (std::optional<std::string> psp = preempt_system_prompt_from(ev, *session)) {
+        const TextFingerprint pfp = instructions_fingerprint(*psp);
+        EB_LOGI(kTag, "session preempt system_prompt chars=%zu bytes=%zu sha256=%s", pfp.chars, pfp.bytes,
+                pfp.sha256_8.c_str());
+        preempt_system_prompt_ = std::move(*psp);
+    }
+    recent_preempt_phrases_.clear();
 
     // session.py:347-356: a non-null non-string voice goes through Python str()
     std::optional<std::string> raw_voice;
@@ -1366,15 +1375,49 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
         if (gw_.preempt) {
             // Hop 0's phrase, without Session::mu (F24).  The deadline counts from t_completed (F36).
             rec.enabled = true;
+            PreemptContext pctx;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pctx.system_prompt = preempt_system_prompt_;
+                pctx.persona = preempt_persona_;
+                pctx.recent_phrases = recent_preempt_phrases_;
+                // Find the most recent spoken assistant reply (before the user turn just appended) for context.
+                if (history_.is_array()) {
+                    for (size_t i = history_.size(); i > 0; --i) {
+                        const Json & m = history_[i - 1];
+                        const Json * role = member(m, "role");
+                        const Json * content = member(m, "content");
+                        if (role && role->is_string() && role->get_ref<const std::string &>() == "assistant" &&
+                            content && content->is_string()) {
+                            std::string prev = py_strip(content->get<std::string>());
+                            if (!prev.empty()) {
+                                constexpr size_t kPrevMaxCp = 40;
+                                if (cp_len(prev) > kPrevMaxCp) {
+                                    prev = cp_prefix(prev, kPrevMaxCp);
+                                }
+                                pctx.prev_assistant = std::move(prev);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             try {
                 rec.r = gw_.preempt->generate(transcript, &cur->cancel,
-                                              cur->t_completed + std::chrono::milliseconds(kPreemptDeadlineMs));
+                                              cur->t_completed + std::chrono::milliseconds(kPreemptDeadlineMs), pctx);
                 if (rec.r.ok()) {
                     rec.validated = true;
                     // test #21 only (F51): FAULT_INJECT=preempt_reject hands the validator an empty raw text (-> S1)
                     const std::string raw =
                         gw_.settings.fault_inject == FaultInject::PreemptReject ? std::string() : rec.r.text;
                     phrase = preempt_phrase(raw, &rec.why);
+                    if (!phrase.empty()) {
+                        std::string guard_why;
+                        if (!preempt_phrase_guard(phrase, transcript, &guard_why)) {
+                            phrase.clear();
+                            rec.why = std::move(guard_why);
+                        }
+                    }
                 }
             } catch (const std::exception & e) {
                 rec.caught = true;  // F25: generate never throws by contract; outcome error, P = ""
@@ -1386,6 +1429,13 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
                 EB_LOGE(kTag, "preempt generate threw response=%s", cur->response_id.c_str());
             }
             rec.phrase = phrase;
+            if (!phrase.empty()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                recent_preempt_phrases_.push_back(phrase);
+                if (recent_preempt_phrases_.size() > 2) {
+                    recent_preempt_phrases_.erase(recent_preempt_phrases_.begin());
+                }
+            }
         }
 
         // If we have a preempt phrase P and MemKernel recall is still pending (paused), start P's

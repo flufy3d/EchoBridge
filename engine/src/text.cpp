@@ -1299,6 +1299,33 @@ std::string preempt_phrase(const std::string & raw, std::string * why) {
     return encode(core);
 }
 
+bool preempt_phrase_guard(const std::string & phrase, const std::string & transcript, std::string * why) {
+    if (why) {
+        why->clear();
+    }
+    if (phrase.empty()) {
+        return false;
+    }
+    const U32 pu = decode(phrase);
+    for (char32_t c : pu) {
+        if (c == 0xFFFD) {
+            if (why) *why = "G3";
+            return false;
+        }
+        if (c >= U'0' && c <= U'9' && transcript.find((char) c) == std::string::npos) {
+            if (why) *why = "G1";
+            return false;
+        }
+    }
+    const U32 pf = alnum_fold_u(pu);
+    const U32 tf = alnum_fold_u(decode(transcript));
+    if (pf.size() >= 5 && !tf.empty() && tf.find(pf) != U32::npos && pf.size() * 100 >= tf.size() * 65) {
+        if (why) *why = "G2";
+        return false;
+    }
+    return true;
+}
+
 std::string continuation_note(const std::string & p) {
     if (p.empty()) {
         return std::string();
@@ -1521,6 +1548,34 @@ std::optional<AsrOverride> asr_override_from(const Json & event, const Json & se
             o.context = cap400(py_strip(ctx->get_ref<const std::string &>()));
             return o;
         }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> preempt_system_prompt_from(const Json & event, const Json & session) {
+    for (const Json * container : {&event, &session}) {
+        const Json * extension = get_object(*container, "extension");
+        const Json * preempt = extension ? get_object(*extension, "preempt") : nullptr;
+        if (!preempt) {
+            continue;
+        }
+        const Json * sp = get(*preempt, "system_prompt");
+        if (!sp) {
+            const Json * extra = get_object(*preempt, "extra");
+            sp = extra ? get(*extra, "system_prompt") : nullptr;
+        }
+        if (!sp || !sp->is_string()) {
+            continue;
+        }
+        std::string s = py_strip(sp->get_ref<const std::string &>());
+        if (s.empty()) {
+            return std::nullopt;
+        }
+        constexpr size_t kMaxPreemptPromptCp = 1500;
+        if (cp_len(s) > kMaxPreemptPromptCp) {
+            s = cp_prefix(s, kMaxPreemptPromptCp);
+        }
+        return s;
     }
     return std::nullopt;
 }

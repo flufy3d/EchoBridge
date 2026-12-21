@@ -159,6 +159,14 @@ inline constexpr char32_t kInterjections[] = U"嗯啊哦噢呃唔嘿哈呀诶欸
 // Property (selftest): clean_for_tts(P) == P for every accepted P.
 std::string preempt_phrase(const std::string & raw, std::string * why);
 
+// Lightweight content safety guard applied after preempt_phrase() on the production turn path.
+// Returns true if `phrase` is safe to speak for `transcript`; false with *why = "G1" | "G2" | "G3":
+//   G1: phrase contains an ASCII digit ('0'-'9') that does not appear in transcript (fabricated number);
+//   G2: alnum_fold(core(phrase)) has >= 5 code points, is a verbatim substring of alnum_fold(transcript),
+//       and covers >= 65% of alnum_fold(transcript) (parroting the user's utterance);
+//   G3: phrase contains U+FFFD (mid-character UTF-8 cutoff).
+bool preempt_phrase_guard(const std::string & phrase, const std::string & transcript, std::string * why = nullptr);
+
 // Plan §2.8: "（你已经说出了「" + p + "」，请从这句话后面直接接着说，不要重复。）".  p is P with its trailing
 // "，".  Returns "" for p == "".
 std::string continuation_note(const std::string & p);
@@ -254,6 +262,11 @@ struct AsrOverride {
     std::string context;                // the AsrRequest::context ("" when no terms)
 };
 std::optional<AsrOverride> asr_override_from(const Json & event, const Json & session);
+
+// Optional client-supplied preempt system prompt override on session.create:
+// extension.preempt.system_prompt (or extension.preempt.extra.system_prompt), checked on event then
+// session.  Stripped, UTF-8 capped at 1500 code points; nullopt if absent/empty/non-string.
+std::optional<std::string> preempt_system_prompt_from(const Json & event, const Json & session);
 
 // session.py _as_bool (§4.5.2): bool true, a non-zero number, or a string in {1,true,yes,on}
 // (stripped, case-insensitive).

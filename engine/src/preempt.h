@@ -17,19 +17,27 @@
 
 namespace eb {
 
-inline constexpr int kPhraseMaxTokens = 5;      // the task: 「第一个标点或满 5 个 token」
-inline constexpr int kPreemptDeadlineMs = 200;  // from t_completed; step 4: min(200, max(150, 3 × p99 under TTS)),
-                                                // p99 76.8 ms -> 200 (F19, F50; var/bench/phase9/p4_s4)
+inline constexpr int kPhraseMaxTokens = 10;     // stop at first punctuation or 10 tokens (<= kPhraseMaxChars=12)
+inline constexpr int kPreemptDeadlineMs = 200;  // from t_completed
 
 struct PreemptParams {
     std::string model_path;   // Settings::preempt_gguf, already expand_user'd
     bool gpu = true;          // false: n_gpu_layers 0 (tools: --cpu, CPU parity)
-    int n_ctx = 512;          // Phase 5: max prompt (300 + 192 + 9 = 501) + 5 gen = 506 <= 512 (saves 168 MiB KV)
-    int n_batch = 512;
-    int n_ubatch = 512;
+    int n_ctx = 1024;         // system + persona + prev reply + max 192-tok transcript + 10 gen <= 1024
+    int n_batch = 1024;
+    int n_ubatch = 256;       // keeps compute buffer lean for 1.7B while prefill splits n_batch transparently
     int n_outputs_max = 1;    // llama_context_params::n_outputs_max (fork llama.h:385, "0 = n_batch"); saves ≈ 297 MiB
     int n_threads = 4;        // n_threads and n_threads_batch
     bool warmup = true;       // the two-part warm-up inside load() (plan §2.6)
+};
+
+// Optional per-turn context for persona-aligned, context-aware pre-emptive phrases.
+struct PreemptContext {
+    std::string system_prompt;               // optional per-session override from extension.preempt.system_prompt
+    std::string persona;                     // compact persona snippet from session.instructions (used when system_prompt is empty)
+    std::string prev_assistant;              // last spoken assistant reply (<= 40 cp)
+    std::vector<std::string> recent_phrases; // last 1-2 spoken preempt phrases
+    bool greedy = false;                     // false = mild sampling (temp=0.25, top_k=6, top_p=0.80); true = argmax
 };
 
 enum class PreemptStop { Punct, Eog, Cap, Cancel, Deadline, Error };
@@ -99,6 +107,9 @@ public:
     // out); k != Continue -> return {out, k}; checks; decode the token.  Prompt > n_batch -> Error.
     PreemptResult generate(const std::string & transcript, const std::atomic<bool> * cancel,
                            std::chrono::steady_clock::time_point deadline, PreemptDebug * debug = nullptr);
+    PreemptResult generate(const std::string & transcript, const std::atomic<bool> * cancel,
+                           std::chrono::steady_clock::time_point deadline, const PreemptContext & ctx,
+                           PreemptDebug * debug = nullptr);
 
     PreemptInfo info() const;   // any thread; fixed after load()
 
@@ -128,5 +139,9 @@ PhraseOutcome phrase_outcome(const PhraseOutcomeInput & in);
 
 // kPreemptSystem (plan §2.6), for tools: --prompt-check, --emit-messages, the HF reference.
 const char * preempt_system_prompt();
+
+// Extracts a compact character/tone persona snippet from client session.instructions (before rule lists,
+// collapsed to a single line, capped at 160 UTF-8 code points) for PreemptContext::persona.
+std::string extract_preempt_persona(const std::string & instructions);
 
 }  // namespace eb

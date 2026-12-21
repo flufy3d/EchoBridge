@@ -463,6 +463,9 @@ private:
     uint64_t asr_segment_ = 0;             // AsrStream::begin()'s token of the open segment, for final()
     Json history_ = Json::array();         // trimmed after every append (§4.8.10)
     std::string system_prompt_;            // built once at session.create (§4.8.1)
+    std::string preempt_system_prompt_;    // optional client override from extension.preempt.system_prompt
+    std::string preempt_persona_;          // compact persona snippet from session.instructions for Preempt
+    std::vector<std::string> recent_preempt_phrases_;  // last <= 2 spoken preempt phrases (anti-repetition)
     Json tools_openai_ = Json::array();    // immutable after session.create (the turn thread reads it unlocked)
     std::set<std::string> tool_names_;     // likewise
     std::string model_ = "unknown";
