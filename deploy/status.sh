@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Print the deployment status an operator needs in one screen.
+# Print EchoBridge single-process deployment status in one screen.
 set -uo pipefail
 
 MODE="${ECHOBRIDGE_STATUS_MODE:-user}"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${ECHOBRIDGE_PORT:-18787}"
 URL="http://127.0.0.1:${PORT}"
 
@@ -31,8 +30,7 @@ fi
 
 echo "== units =="
 "${SYSTEMCTL[@]}" --no-pager --lines=0 status \
-  echobridge-gateway.service echobridge-asr.service echobridge-asr-vllm.service \
-  echobridge-tts.service echobridge-watchdog.timer 2>&1 | sed -n '1,100p'
+  echobridge-gateway.service echobridge-watchdog.timer 2>&1 | sed -n '1,40p'
 
 echo
 echo "== health =="
@@ -44,9 +42,7 @@ echo "== metrics =="
 curl -fsS --max-time 3 "${URL}/metrics" 2>/dev/null || true
 
 echo
-echo "== voice models =="
-# Under WSL2 the Linux nvidia-smi leaks NVRM pool in the Windows driver on
-# every run (docs/WSL_GPU_LEAK.md); the Windows binary does not.
+echo "== gpu =="
 NVSMI=nvidia-smi
 [[ -x /mnt/c/Windows/System32/nvidia-smi.exe ]] && NVSMI=/mnt/c/Windows/System32/nvidia-smi.exe
 "$NVSMI" --query-gpu=name,memory.used,memory.total,utilization.gpu \
@@ -59,5 +55,4 @@ if command -v tailscale >/dev/null 2>&1; then
 fi
 
 echo
-echo "state: ${ROOT}/var (local, ignored)"
-echo "logs:  ${JOURNAL[*]} -u echobridge-gateway -n 50"
+echo "logs: ${JOURNAL[*]} -u echobridge-gateway -n 50"

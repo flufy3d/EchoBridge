@@ -1,47 +1,60 @@
-# Register a per-user logon task that keeps EchoBridge running in WSL2.
-# No administrator rights are required.  Run from a normal PowerShell prompt:
+# Register a per-user logon task that runs EchoBridge natively on Windows (no WSL, no admin).
 #
 #   powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1
-#
-# Linger must be enabled once so the user systemd manager survives after the
-# last terminal closes:
-#
-#   wsl -d Ubuntu-26.04 -u flufy3d -- sudo loginctl enable-linger flufy3d
 param(
-  [string]$Distro = "Ubuntu-26.04",
-  [string]$LinuxUser = "flufy3d",
-  [string]$TaskName = "EchoBridge WSL"
+    [string]$Bin      = "E:\build\echobridge-win\echobridge-server.exe",
+    [string]$EnvFile  = "E:\EchoBridge\config\echobridge.env",
+    [string]$LogFile  = "E:\EchoBridge\logs\server.log",
+    [string]$TaskName = "EchoBridge Server",
+    [switch]$StartNow
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $starter = Join-Path $root "deploy\windows\start-echobridge.ps1"
-if (-not (Test-Path $starter)) {
-  throw "starter script missing: $starter"
+if (-not (Test-Path -LiteralPath $starter)) {
+    throw "starter script missing: $starter"
+}
+if (-not (Test-Path -LiteralPath $Bin)) {
+    throw "binary missing: $Bin (run scripts\build_windows.ps1 first)"
+}
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+    throw "env file missing: $EnvFile"
 }
 
-$action = New-ScheduledTaskAction `
-  -Execute "powershell.exe" `
-  -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$starter`""
+# Clean up legacy WSL tasks if present
+foreach ($legacy in @("EchoBridge WSL", "EchoBridge WSL Watchdog")) {
+    Unregister-ScheduledTask -TaskName $legacy -Confirm:$false -ErrorAction SilentlyContinue
+}
 
+$arg = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$starter`" -Bin `"$Bin`" -EnvFile `"$EnvFile`" -LogFile `"$LogFile`""
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $settings = New-ScheduledTaskSettingsSet `
-  -AllowStartIfOnBatteries `
-  -DontStopIfGoingOnBatteries `
-  -StartWhenAvailable `
-  -MultipleInstances IgnoreNew `
-  -RestartCount 999 `
-  -RestartInterval (New-TimeSpan -Minutes 1) `
-  -ExecutionTimeLimit ([TimeSpan]::Zero)
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -MultipleInstances IgnoreNew `
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -ExecutionTimeLimit ([TimeSpan]::Zero)
 
 Register-ScheduledTask `
-  -TaskName $TaskName `
-  -Action $action `
-  -Trigger $trigger `
-  -Settings $settings `
-  -Description "Start EchoBridge gateway, ASR and TTS in WSL2" `
-  -Force | Out-Null
+    -TaskName $TaskName `
+    -Action $action `
+    -Trigger $trigger `
+    -Settings $settings `
+    -Description "Run EchoBridge C++ realtime voice engine natively on Windows" `
+    -Force | Out-Null
 
-Write-Host "registered scheduled task: $TaskName"
-Write-Host "test it now: Start-ScheduledTask -TaskName '$TaskName'"
-Write-Host "check linger: wsl -d $Distro -u $LinuxUser -- loginctl show-user $LinuxUser -p Linger"
+Write-Host "Registered scheduled task: $TaskName"
+Write-Host "  binary:  $Bin"
+Write-Host "  env:     $EnvFile"
+Write-Host "  log:     $LogFile"
+if ($StartNow) {
+    Start-ScheduledTask -TaskName $TaskName
+    Write-Host "Started task '$TaskName'."
+} else {
+    Write-Host "Start now: Start-ScheduledTask -TaskName '$TaskName'"
+}
+Write-Host "Status:    powershell -ExecutionPolicy Bypass -File deploy\windows\status.ps1"

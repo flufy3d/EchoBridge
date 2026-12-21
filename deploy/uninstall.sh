@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Remove EchoBridge systemd units.  Configuration and models are kept unless
-# --purge-env is given, so a rollback does not need a token re-entry.
+# Remove EchoBridge systemd units.  Configuration and models are kept unless --purge-env.
 set -euo pipefail
 
 MODE=""
@@ -38,18 +37,11 @@ else
   SYSTEMCTL=(systemctl --user)
 fi
 
-"${SYSTEMCTL[@]}" disable --now echobridge-watchdog.timer 2>/dev/null || true
-"${SYSTEMCTL[@]}" disable --now echobridge-gateway.service 2>/dev/null || true
-"${SYSTEMCTL[@]}" disable --now echobridge-asr.service 2>/dev/null || true
-"${SYSTEMCTL[@]}" disable --now echobridge-asr-vllm.service 2>/dev/null || true
-"${SYSTEMCTL[@]}" disable --now echobridge-tts.service 2>/dev/null || true
-rm -f \
-  "$UNIT_DIR/echobridge-gateway.service" \
-  "$UNIT_DIR/echobridge-asr.service" \
-  "$UNIT_DIR/echobridge-asr-vllm.service" \
-  "$UNIT_DIR/echobridge-tts.service" \
-  "$UNIT_DIR/echobridge-watchdog.service" \
-  "$UNIT_DIR/echobridge-watchdog.timer"
+for u in echobridge-watchdog.timer echobridge-asr-probe.timer echobridge-gateway.service echobridge-asr.service echobridge-asr-vllm.service echobridge-tts.service echobridge-asr-probe.service; do
+  "${SYSTEMCTL[@]}" disable --now "$u" 2>/dev/null || true
+  rm -rf "$UNIT_DIR/$u" "$UNIT_DIR/$u.d"
+done
+rm -f "$UNIT_DIR/echobridge-watchdog.service"
 "${SYSTEMCTL[@]}" daemon-reload
 
 if ((PURGE_ENV)); then
@@ -59,4 +51,4 @@ else
   echo "kept $ENV_DIR (use --purge-env to remove)"
 fi
 
-echo "EchoBridge units removed. Device fallback to Doubao is unchanged."
+echo "EchoBridge units removed."

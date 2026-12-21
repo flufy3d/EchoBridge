@@ -1,8 +1,8 @@
 [Unit]
-Description=EchoBridge realtime voice gateway
+Description=EchoBridge realtime voice engine (single-process C++ / CUDA)
 Documentation=file://@ROOT@/docs/DEPLOY.md
-After=network-online.target @WORKER_UNITS@
-Wants=network-online.target @WORKER_UNITS@
+After=network-online.target
+Wants=network-online.target
 StartLimitIntervalSec=120
 StartLimitBurst=5
 
@@ -11,15 +11,14 @@ Type=simple
 User=@USER@
 WorkingDirectory=@ROOT@
 Environment=HOME=@HOME@
-Environment=PYTHONPATH=@ROOT@/src
 EnvironmentFile=@ENV_FILE@
-ExecStartPre=/bin/bash @ROOT@/deploy/wait-for-workers.sh
-ExecStart=@PYTHON@ -m echobridge
+ExecStart=@BIN@
 Restart=always
 RestartSec=2
-TimeoutStartSec=360
+TimeoutStartSec=120
 TimeoutStopSec=25
 KillSignal=SIGINT
+MemoryMax=4G
 NoNewPrivileges=true
 PrivateTmp=true
 

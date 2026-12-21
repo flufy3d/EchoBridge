@@ -1,7 +1,11 @@
 param(
-  [string]$TaskName = "EchoBridge WSL"
+    [string]$TaskName = "EchoBridge Server"
 )
 
 $ErrorActionPreference = "Stop"
-Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-Write-Host "removed scheduled task: $TaskName"
+foreach ($name in @($TaskName, "EchoBridge WSL", "EchoBridge WSL Watchdog")) {
+    Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+}
+Get-Process -Name "echobridge-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Write-Host "Removed scheduled task '$TaskName' (and any legacy WSL tasks)."
