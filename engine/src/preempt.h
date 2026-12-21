@@ -24,7 +24,7 @@ inline constexpr int kPreemptDeadlineMs = 200;  // from t_completed; step 4: min
 struct PreemptParams {
     std::string model_path;   // Settings::preempt_gguf, already expand_user'd
     bool gpu = true;          // false: n_gpu_layers 0 (tools: --cpu, CPU parity)
-    int n_ctx = 2048;         // the task's fixed value
+    int n_ctx = 512;          // Phase 5: max prompt (300 + 192 + 9 = 501) + 5 gen = 506 <= 512 (saves 168 MiB KV)
     int n_batch = 512;
     int n_ubatch = 512;
     int n_outputs_max = 1;    // llama_context_params::n_outputs_max (fork llama.h:385, "0 = n_batch"); saves ≈ 297 MiB
@@ -84,6 +84,10 @@ public:
     // false + *error (short; no file contents) on any failure; the object then stays unusable (generate ->
     // Error "not loaded").  Takes Preempt::mu.  Never throws.
     bool load(const PreemptParams & params, std::string * error);
+
+    // Takes Preempt::mu; binds the preempt llama context to the given hardware CUDA stream priority.
+    void    set_stream_priority(int32_t cuda_prio);
+    int32_t get_stream_priority() const;
 
     // Any thread, never under another lock.  Blocks on Preempt::mu, then GPU compute.  Never throws (every
     // exception becomes Error).  cancel may be null.  Checks, in this order, "*cancel -> Cancel" then

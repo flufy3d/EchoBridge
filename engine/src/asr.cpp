@@ -140,9 +140,31 @@ struct Asr::Impl {
     // fast path: the prompt head (chunk 0: system turn + "<|im_start|>user\n<|audio_start|>") whose KV
     // sits at [0, head_ids.size()) of seq 0; empty when the KV holds no reusable head
     std::vector<llama_token> head_ids;
+    bool has_prio = false;
+    int32_t cur_prio = 0;
+
+    void apply_priority(int32_t prio) {
+        if (has_prio && cur_prio == prio) {
+            return;
+        }
+        has_prio = true;
+        cur_prio = prio;
+        if (lctx) {
+            llama_set_stream_priority(lctx, prio);
+        }
+        if (mctx) {
+            mtmd_set_stream_priority(mctx, prio);
+        }
+    }
+
+    void poll_priority(const std::atomic<int32_t> * live_prio) {
+        if (live_prio) {
+            apply_priority(live_prio->load(std::memory_order_relaxed));
+        }
+    }
 
     bool run(const float * pcm, size_t n, const AsrRequest & req, AsrResult & res, AsrStats & st,
-             const std::atomic<bool> * cancel, AsrDebug * dbg);
+             const std::atomic<bool> * cancel, AsrDebug * dbg, const std::atomic<int32_t> * live_prio);
     bool prefill_fast(const mtmd_input_chunks * chunks, const std::vector<float> & rows,
                       const std::vector<size_t> & row_off, const std::vector<llama_token> & feed,
                       AsrStats & st, std::vector<int32_t> & out_idx);
@@ -174,6 +196,7 @@ bool Asr::load(const AsrParams & params) {
     cp.n_batch         = (uint32_t) params.n_batch;
     cp.n_ubatch        = (uint32_t) params.n_ubatch;
     cp.n_seq_max       = 1;
+    cp.n_outputs_max   = (uint32_t) params.n_outputs_max;
     cp.n_threads       = params.n_threads;
     cp.n_threads_batch = params.n_threads;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -231,7 +254,7 @@ bool Asr::load(const AsrParams & params) {
         for (const auto & clip : clips) {
             AsrResult res;
             AsrStats st;
-            if (!impl->run(clip.first, clip.second, req, res, st, nullptr, nullptr)) {
+            if (!impl->run(clip.first, clip.second, req, res, st, nullptr, nullptr, nullptr)) {
                 fprintf(stderr, "asr: warm-up failed\n");
                 return false;
             }
@@ -242,7 +265,7 @@ bool Asr::load(const AsrParams & params) {
         for (int k = 1; k <= 7; k++) {
             AsrResult res;
             AsrStats st;
-            if (!impl->run(noise.data(), (size_t) (16000 * k + 8000), req, res, st, nullptr, nullptr)) {
+            if (!impl->run(noise.data(), (size_t) (16000 * k + 8000), req, res, st, nullptr, nullptr, nullptr)) {
                 fprintf(stderr, "asr: warm-up failed\n");
                 return false;
             }
@@ -267,7 +290,7 @@ bool Asr::load(const AsrParams & params) {
             req.draft = draft.empty() ? nullptr : &draft;
             AsrResult res;
             AsrStats st;
-            if (!impl->run(clips[draft_clip[k]].first, clips[draft_clip[k]].second, req, res, st, nullptr, nullptr)) {
+            if (!impl->run(clips[draft_clip[k]].first, clips[draft_clip[k]].second, req, res, st, nullptr, nullptr, nullptr)) {
                 fprintf(stderr, "asr: fast-path warm-up failed\n");
                 return false;
             }
@@ -276,8 +299,17 @@ bool Asr::load(const AsrParams & params) {
     return true;
 }
 
+void Asr::set_stream_priority(int32_t cuda_prio) {
+    impl->apply_priority(cuda_prio);
+}
+
+int32_t Asr::get_stream_priority() const {
+    return impl->lctx ? llama_get_stream_priority(impl->lctx) : 0;
+}
+
 bool Asr::Impl::run(const float * pcm, size_t n, const AsrRequest & req, AsrResult & res, AsrStats & st,
-                    const std::atomic<bool> * cancel, AsrDebug * dbg) {
+                    const std::atomic<bool> * cancel, AsrDebug * dbg, const std::atomic<int32_t> * live_prio) {
+    poll_priority(live_prio);
     const auto t0 = std::chrono::steady_clock::now();
     const std::string lang_name = asr_language_name(req.language);
     const std::string prompt = build_prompt(req.context, lang_name);
@@ -312,6 +344,7 @@ bool Asr::Impl::run(const float * pcm, size_t n, const AsrRequest & req, AsrResu
             res.cancelled = true;
             return true;
         }
+        poll_priority(live_prio);
         const size_t nt = mtmd_input_chunk_get_n_tokens(ch);
         const auto te = std::chrono::steady_clock::now();
         if (mtmd_encode_chunk(mctx, ch) != 0) {
@@ -392,6 +425,7 @@ bool Asr::Impl::run(const float * pcm, size_t n, const AsrRequest & req, AsrResu
             res.cancelled = true;
             break;
         }
+        poll_priority(live_prio);
         const auto tp = std::chrono::steady_clock::now();
         llama_pos n_past = 0;
         std::vector<int32_t> out_idx;  // fast path: batch index of the logits that predict token i
@@ -500,6 +534,7 @@ bool Asr::Impl::run(const float * pcm, size_t n, const AsrRequest & req, AsrResu
                     res.cancelled = true;
                     break;
                 }
+                poll_priority(live_prio);
                 llama_batch_ext_clear(batch);
                 const int32_t idx = llama_batch_ext_add_token(batch, 0, res.tokens.back());
                 const llama_pos pos = n_past++;
@@ -668,7 +703,8 @@ bool Asr::Impl::prefill_fast(const mtmd_input_chunks * chunks, const std::vector
 }
 
 bool Asr::transcribe(const float * pcm16k, size_t n, const AsrRequest & req, AsrResult & result,
-                     AsrStats * stats, const std::atomic<bool> * cancel, AsrDebug * debug) {
+                     AsrStats * stats, const std::atomic<bool> * cancel, AsrDebug * debug,
+                     const std::atomic<int32_t> * live_prio) {
     const auto t0 = std::chrono::steady_clock::now();
     AsrStats local;
     AsrStats & st = stats ? *stats : local;
@@ -685,18 +721,19 @@ bool Asr::transcribe(const float * pcm16k, size_t n, const AsrRequest & req, Asr
         fprintf(stderr, "asr: empty audio\n");
         return false;
     }
-    const bool ok = impl->run(pcm16k, n, req, result, st, cancel, debug);
+    const bool ok = impl->run(pcm16k, n, req, result, st, cancel, debug, live_prio);
     st.total_ms = ms_since(t0);
     return ok;
 }
 
 bool Asr::transcribe(const int16_t * pcm16k, size_t n, const AsrRequest & req, AsrResult & result,
-                     AsrStats * stats, const std::atomic<bool> * cancel, AsrDebug * debug) {
+                     AsrStats * stats, const std::atomic<bool> * cancel, AsrDebug * debug,
+                     const std::atomic<int32_t> * live_prio) {
     std::vector<float> f(n);
     for (size_t i = 0; i < n; i++) {
         f[i] = (float) pcm16k[i] / 32768.0f;
     }
-    return transcribe(f.data(), n, req, result, stats, cancel, debug);
+    return transcribe(f.data(), n, req, result, stats, cancel, debug, live_prio);
 }
 
 }  // namespace eb

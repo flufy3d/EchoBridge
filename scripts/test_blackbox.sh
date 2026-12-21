@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
 # Protocol-level black-box suite (WebSocket + HTTP + fake LLM only).
 #
-#   bash scripts/test_blackbox.sh                 # whole suite, Python gateway
+#   bash scripts/test_blackbox.sh                 # whole suite (C++ echobridge-server)
 #   bash scripts/test_blackbox.sh -q -rA          # pytest options only: whole suite
-#   bash scripts/test_blackbox.sh tests/blackbox/test_http.py -q -x   # one file
+#   bash scripts/test_blackbox.sh tests/blackbox/test_preempt.py -v
 #   ECHOBRIDGE_BB_CMD=/path/to/echobridge-server bash scripts/test_blackbox.sh
 #
-# tests/blackbox is collected only when no test path is given, so a file or
-# node id selects just that.  The script adds no verbosity flag of its own
-# (pytest -qq would hide the "N passed" line).
-#
-# Env: ECHOBRIDGE_BB_ENV_FILE (default ~/.config/echobridge/echobridge.env),
+# Env: ECHOBRIDGE_BB_CMD (default ~/build/echobridge/echobridge-server),
+#      ECHOBRIDGE_BB_ENV_FILE (default ~/.config/echobridge/echobridge.env),
 #      ECHOBRIDGE_BB_AUDIO_DIR (default var/), ECHOBRIDGE_BB_READY_TIMEOUT_S.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${ECHOBRIDGE_PYTHON:-$HOME/.venvs/echobridge/bin/python}"
+export ECHOBRIDGE_BB_CMD="${ECHOBRIDGE_BB_CMD:-$HOME/build/echobridge/echobridge-server}"
 cd "$ROOT"
 
 has_path=0

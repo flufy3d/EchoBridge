@@ -757,7 +757,6 @@ void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
                 s["item_id"] = ev.item_id;
                 send_locked(std::move(s), nullptr, false);
             }
-            early_id_ = 0;
             if (engine_ok_locked()) {
                 AsrRequest req;  // §4.7.1: tie_margin stays −1 (= AsrParams 0.25)
                 req.language = gw_.settings.asr_language;
@@ -774,7 +773,7 @@ void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
                 break;
             }
             if (engine_ok_locked()) {
-                early_id_ = gw_.asr_stream->early(pcm_samples(ev.pcm), ev.pcm.size() / 2);
+                (void) gw_.asr_stream->early(pcm_samples(ev.pcm), ev.pcm.size() / 2);
             }
             break;
         }
@@ -813,8 +812,6 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
         cancel_active_locked(true, !full_duplex_, "barge_in");
         barge = true;
     }
-    // Step 3: clear early_id_ first: the segment's ASR early pass is consumed by this final.
-    early_id_ = 0;
     if (!engine_ok_locked()) {
         discard_speculative_locked(false);
         return;
@@ -1091,8 +1088,6 @@ void Session::finish_response_locked(const std::shared_ptr<ResponseCtx> & ctx) {
 
 void Session::discard_speculative_locked(bool cancel_asr) {
     // session.py:885-899, the ASR side only: Phase 4 (D1) removed the speculative cloud stream, so this
-    // clears the ASR early pass's id (no reader since Phase 4) and cancels the ASR segment.
-    early_id_ = 0;
     // §2.4: holder only (not "open": close's cleanup runs it on a session whose send already failed)
     if (cancel_asr && gw_.asr_stream && gw_.slot.is_holder(this)) {
         gw_.asr_stream->cancel();

@@ -255,8 +255,8 @@ cmd_fixtures() {
             # the VAD module's gate 4 (p3_vad REPORT §Gate 4) with the main build: VAD dumps at leads 0..1200 ms,
             # idle and playback, through echobridge-asr-bench fast and seq, hotword.wav also with hotwords
             local d=${FIXDIR:-$OUT/fixtures_offline}
-            local M=(--model "$HOME/models/echobridge/qwen3asr-0.6b-text-bf16.gguf"
-                     --mmproj "$HOME/models/echobridge/qwen3asr-0.6b-mmproj-f16.gguf")
+            local M=(--model "$HOME/models/echobridge/qwen3asr-0.6b-text-q8_0.gguf"
+                     --mmproj "$HOME/models/echobridge/qwen3asr-0.6b-mmproj-q8_0.gguf")
             "$PY" scripts/vad_parity.py prep --out "$d"
             "$PY" scripts/vad_parity.py fixtures-dump --tool "$TOOL" --out "$d"
             "$PY" scripts/vad_parity.py fixtures-dump --tool "$TOOL" --out "$d" --playback

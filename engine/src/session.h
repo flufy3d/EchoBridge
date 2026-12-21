@@ -435,8 +435,6 @@ private:
                                            // releases it
     LlmStreams streams_;                   // its mutex = Session::streams_mu (leaf)
     uint64_t asr_segment_ = 0;             // AsrStream::begin()'s token of the open segment, for final()
-    uint64_t early_id_ = 0;                // AsrStream::early()'s id of the open segment, 0 = none (no reader
-                                           // since Phase 4; Phase 5 cleanup candidate)
     Json history_ = Json::array();         // trimmed after every append (§4.8.10)
     std::string system_prompt_;            // built once at session.create (§4.8.1)
     Json tools_openai_ = Json::array();    // immutable after session.create (the turn thread reads it unlocked)

@@ -6,6 +6,7 @@
 #include "gateway_tool.h"
 
 #include "config.h"
+#include "platform.h"
 #include "vad.h"
 #include "wav.h"
 
@@ -206,9 +207,22 @@ Json params_json(const VadParams & p) {
 }
 
 double thread_cpu_us() {
+#ifdef _WIN32
+    FILETIME create_t{}, exit_t{}, kernel_t{}, user_t{};
+    if (GetThreadTimes(GetCurrentThread(), &create_t, &exit_t, &kernel_t, &user_t)) {
+        ULARGE_INTEGER k{}, u{};
+        k.LowPart = kernel_t.dwLowDateTime;
+        k.HighPart = kernel_t.dwHighDateTime;
+        u.LowPart = user_t.dwLowDateTime;
+        u.HighPart = user_t.dwHighDateTime;
+        return double(k.QuadPart + u.QuadPart) * 0.1;  // 100 ns ticks -> us
+    }
+    return 0.0;
+#else
     timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+#endif
 }
 
 Json stats_us(std::vector<double> v) {
@@ -470,7 +484,10 @@ int vad_main(int argc, char ** argv) {
 namespace {
 
 // Never called.  References every function of vad.h, so a missing definition fails the link (interfaces §2).
-__attribute__((used)) void link_probe() {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((used))
+#endif
+void link_probe() {
     using namespace eb;
     SileroState st;
     st.reset();

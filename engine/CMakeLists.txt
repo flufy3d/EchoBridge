@@ -19,13 +19,21 @@ set(LLAMA_CPP_DIR "$ENV{HOME}/src/llama.cpp" CACHE PATH "llama.cpp fork source t
 set(LLAMA_CPP_BUILD_DIR "${LLAMA_CPP_DIR}/build" CACHE PATH "llama.cpp fork build tree")
 
 set(LLAMA_LIB_DIR "${LLAMA_CPP_BUILD_DIR}/bin")
+# On MSVC/Windows, import libs (.lib) can live in bin/, lib/, src/, ggml/src/, or tools/mtmd/ depending on
+# single-config (Ninja) vs multi-config (VS) generators.
+set(LLAMA_LIB_SEARCH_DIRS
+    "${LLAMA_LIB_DIR}"
+    "${LLAMA_LIB_DIR}/Release"
+    "${LLAMA_CPP_BUILD_DIR}/lib"
+    "${LLAMA_CPP_BUILD_DIR}/lib/Release"
+    "${LLAMA_CPP_BUILD_DIR}/src"
+    "${LLAMA_CPP_BUILD_DIR}/src/Release"
+    "${LLAMA_CPP_BUILD_DIR}/ggml/src"
+    "${LLAMA_CPP_BUILD_DIR}/ggml/src/Release"
+    "${LLAMA_CPP_BUILD_DIR}/tools/mtmd"
+    "${LLAMA_CPP_BUILD_DIR}/tools/mtmd/Release")
 # find_library caches its result: re-resolve when LLAMA_CPP_BUILD_DIR changes in an existing build tree,
 # or the link keeps the old tree's libraries while the rpath points at the new one
-# ggml-cpu: the CPU backend API (ggml_backend_cpu_init, ggml_backend_cpu_set_n_threads, ggml_graph_compute)
-# is exported only by libggml-cpu.so.  Nothing in engine/ calls it today: the gateway's Silero VAD
-# (vad.cpp) was moved off the ggml graph to plain float64 C++ loops (vad review R3), so the entry is kept
-# only for a future CPU-backend user.  libggml.so already has it as NEEDED, so this adds no library at run
-# time; with --as-needed a binary that does not call it gets no NEEDED entry for it.
 set(EB_FORK_LIBS llama mtmd ggml ggml-base ggml-cpu)
 if(NOT "${EB_LIB_DIR_RESOLVED}" STREQUAL "${LLAMA_LIB_DIR}")
     foreach(lib ${EB_FORK_LIBS})
@@ -34,7 +42,7 @@ if(NOT "${EB_LIB_DIR_RESOLVED}" STREQUAL "${LLAMA_LIB_DIR}")
     set(EB_LIB_DIR_RESOLVED "${LLAMA_LIB_DIR}" CACHE INTERNAL "directory the EB_LIB_* paths came from")
 endif()
 foreach(lib ${EB_FORK_LIBS})
-    find_library(EB_LIB_${lib} NAMES ${lib} PATHS "${LLAMA_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(EB_LIB_${lib} NAMES ${lib} PATHS ${LLAMA_LIB_SEARCH_DIRS} NO_DEFAULT_PATH REQUIRED)
 endforeach()
 
 add_library(llama_fork INTERFACE)
@@ -50,7 +58,10 @@ target_link_libraries(llama_fork INTERFACE
 set(CMAKE_BUILD_RPATH "${LLAMA_LIB_DIR}")
 set(CMAKE_INSTALL_RPATH "${LLAMA_LIB_DIR}")
 
-if(NOT MSVC)
+if(MSVC)
+    add_compile_options(/utf-8 /W3 /wd4244 /wd4267 /wd4996)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
 
@@ -81,7 +92,11 @@ find_package(Threads REQUIRED)
 set(EB_HTTPLIB_CPP "${LLAMA_CPP_DIR}/vendor/cpp-httplib/httplib.cpp")
 # vendored code: its warnings only are silenced (our sources keep -Wall -Wextra; httplib.h and
 # nlohmann/json.hpp come through the SYSTEM include of ${LLAMA_CPP_DIR}/vendor)
-set_source_files_properties("${EB_HTTPLIB_CPP}" PROPERTIES COMPILE_OPTIONS "-w")
+if(MSVC)
+    set_source_files_properties("${EB_HTTPLIB_CPP}" PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties("${EB_HTTPLIB_CPP}" PROPERTIES COMPILE_OPTIONS "-w")
+endif()
 
 add_library(echobridge_gateway STATIC
     src/config.cpp
@@ -96,6 +111,9 @@ add_library(echobridge_gateway STATIC
 # PUBLIC: httplib.h's class layout depends on it, so every user of the header must agree with httplib.cpp
 target_compile_definitions(echobridge_gateway PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(echobridge_gateway PUBLIC echobridge_core OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(WIN32)
+    target_link_libraries(echobridge_gateway PUBLIC ws2_32 crypt32 psapi)
+endif()
 
 add_executable(echobridge-server src/server.cpp)
 target_link_libraries(echobridge-server PRIVATE echobridge_gateway)

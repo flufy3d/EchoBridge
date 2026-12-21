@@ -17,6 +17,8 @@ struct TtsParams {
     std::string mmproj_path;   // qwen3tts mmproj GGUF (code predictor, Code2Wav, reference encoders)
     int n_ctx     = 640;       // prompt (96 rows with an 86-frame reference) + max_frames
     int n_batch   = 128;
+    int n_ubatch  = 128;       // explicit ubatch size (Phase 5)
+    int n_outputs_max = 1;     // talker only needs 1 output row per batch: cuts compute buffer 153.6 -> ~12 MiB
     int n_threads = 4;
     int max_frames = 512;      // per utterance, 41 s
     // Text-scaled frame budget for sampled runs (var/bench/phase9/p3_tts_runaway/REPORT.md, VERIFY.md): the model
@@ -71,6 +73,10 @@ public:
     Tts & operator=(const Tts &) = delete;
 
     bool load(const TtsParams & params);
+    // Owner thread only (or after load(), before TtsWorker starts): sets CUDA stream priorities for
+    // first chunk (prefill + initial ramp frames + first Code2Wav flush) and subsequent frames.
+    void    set_stream_priorities(int32_t first_chunk_prio, int32_t continue_prio);
+    int32_t get_stream_priority() const;
     // voice registration: speaker embedding + codec codes of a reference clip (wav/flac/mp3)
     bool encode_voice(const std::string & id, const std::string & clip_path, const std::string & ref_text,
                       TtsVoice & out);

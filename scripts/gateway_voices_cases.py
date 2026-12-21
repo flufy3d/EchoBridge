@@ -78,8 +78,8 @@ KIND = dict(CPP_KEYS)
 GGUF_DEFAULTS = {
     "TTS_TALKER_GGUF": "~/models/echobridge/qwen3tts-0.6b-talker-q8_0.gguf",
     "TTS_MMPROJ_GGUF": "~/models/echobridge/qwen3tts-0.6b-mmproj-q8_0.gguf",
-    "ASR_GGUF": "~/models/echobridge/qwen3asr-0.6b-text-bf16.gguf",
-    "ASR_MMPROJ_GGUF": "~/models/echobridge/qwen3asr-0.6b-mmproj-f16.gguf",
+    "ASR_GGUF": "~/models/echobridge/qwen3asr-0.6b-text-q8_0.gguf",
+    "ASR_MMPROJ_GGUF": "~/models/echobridge/qwen3asr-0.6b-mmproj-q8_0.gguf",
     "VAD_GGUF": "~/models/echobridge/silero-vad-6.2.3-f32.gguf",
     "PREEMPT_GGUF": "~/models/echobridge/qwen3-0.6b-q4_k_m.gguf",
 }

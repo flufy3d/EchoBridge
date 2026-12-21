@@ -854,9 +854,13 @@ class Gateway:
     def command(self) -> list[str]:
         cmd = os.environ.get("ECHOBRIDGE_BB_CMD", "").strip()
         if cmd:
-            return shlex.split(os.path.expanduser(cmd))
-        python = os.environ.get("ECHOBRIDGE_PYTHON", str(Path.home() / ".venvs/echobridge/bin/python"))
-        return [python, "-m", "echobridge"]
+            parts = shlex.split(cmd, posix=(os.name != "nt"))
+            if parts:
+                parts[0] = os.path.expanduser(parts[0])
+            return parts
+        if os.name == "nt":
+            return [r"E:\build\echobridge-win\echobridge-server.exe"]
+        return [str(Path.home() / "build/echobridge/echobridge-server")]
 
     def start(self, timeout: float | None = None, wait: str = "readyz") -> "Gateway":
         """Start the process and wait until ``/<wait>`` answers 200.
@@ -872,11 +876,18 @@ class Gateway:
             # Default target: the Python gateway from this checkout.
             env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ROOT / "src"), env.get("PYTHONPATH", "")]))
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        log = open(self.log_path, "wb")
-        self.proc = subprocess.Popen(
-            self.command(), cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        self._log_fh = open(self.log_path, "wb")
+        popen_kw: dict[str, Any] = {
+            "cwd": str(ROOT),
+            "env": env,
+            "stdout": self._log_fh,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kw["start_new_session"] = True
+        self.proc = subprocess.Popen(self.command(), **popen_kw)
         try:
             self.wait_ready(wait, timeout)
         except TimeoutError:
@@ -904,14 +915,33 @@ class Gateway:
         raise TimeoutError(f"gateway /{wait} not 200 in {timeout}s: {last}; log {self.log_path}")
 
     def stop(self) -> int | None:
-        if not self.proc or self.proc.poll() is not None:
-            return self.proc.returncode if self.proc else None
+        rc = None
         try:
-            os.killpg(self.proc.pid, signal.SIGINT)
-            return self.proc.wait(25)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-            return self.proc.wait(10)
+            if not self.proc or self.proc.poll() is not None:
+                rc = self.proc.returncode if self.proc else None
+            elif os.name == "nt":
+                try:
+                    self.proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    rc = self.proc.wait(25)
+                except (OSError, subprocess.TimeoutExpired):
+                    self.proc.kill()
+                    rc = self.proc.wait(10)
+            else:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGINT)
+                    rc = self.proc.wait(25)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    rc = self.proc.wait(10)
+        finally:
+            fh = getattr(self, "_log_fh", None)
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                self._log_fh = None
+        return rc
 
     def get(self, path: str, **kw: Any) -> httpx.Response:
         return httpx.get(self.base_url + path, timeout=kw.pop("timeout", 10), **kw)

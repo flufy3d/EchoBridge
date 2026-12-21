@@ -57,6 +57,9 @@ namespace eb {
 struct AsrStreamParams {
     int partial_every_ms = 1000;  // new audio per partial pass; <= 0: no partials
     int partial_min_ms   = 500;   // no partial before the segment holds this much audio
+    bool use_stream_priority = false;
+    int32_t prio_final       = 0;  // CUDA priority for final passes (and promoted early passes)
+    int32_t prio_speculative = 0;  // CUDA priority for partial / unpromoted early passes
 };
 
 // What happened in the current segment (reset by begin()); stats() returns a copy.
@@ -188,6 +191,7 @@ private:
     uint64_t running_id_ = 0;
     uint64_t resumed_id_ = 0;         // the speculative job resume() asked to stop while it ran
     std::atomic<bool> cancel_flag_{false};
+    std::atomic<int32_t> active_prio_{0};
     bool cancel_timed_ = false;
     Clock::time_point t_cancel_;
     Slot spec_;

@@ -17,15 +17,17 @@
 #include "session.h"
 
 #include "common.h"
+#include "platform.h"
 
 #include "ggml-backend.h"
 
 #include <cpp-httplib/httplib.h>
 
+#ifndef _WIN32
 #include <pthread.h>
 #include <signal.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +37,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <string>
@@ -94,22 +97,9 @@ double uptime_s(const eb::GatewayContext & gw) {
     return seconds_since(gw.started_at);
 }
 
-// app.py:33-42: VmRSS from /proc/self/status, MiB rounded to 0.1
+// app.py:33-42: resident set size in MiB rounded to 0.1
 double rss_mb() {
-    FILE * f = fopen("/proc/self/status", "r");
-    if (!f) {
-        return 0.0;
-    }
-    char line[256];
-    double mb = 0.0;
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "VmRSS:", 6) == 0) {
-            mb = round1((double) strtol(line + 6, nullptr, 10) / 1024.0);
-            break;
-        }
-    }
-    fclose(f);
-    return mb;
+    return eb::process_rss_mb();
 }
 
 void reply_json(httplib::Response & res, const Json & j, int status = 200) {
@@ -237,7 +227,7 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
         j["ok"] = true;
         j["service"] = kService;
         j["version"] = kVersion;
-        j["pid"] = (int) getpid();
+        j["pid"] = eb::current_pid();
         j["uptime_s"] = round1(uptime_s(gw));
         j["rss_mb"] = rss_mb();
         const std::shared_ptr<eb::Session> active = gw.slot.holder();
@@ -465,14 +455,13 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
 // ---- loader (§2.1; §4.2 /readyz; §4.9.3 pins; §4.11 voices) ------------------------------------------
 
 std::string file_error(const std::string & path, const char * key) {
-    struct stat sb;
     if (path.empty()) {
         return std::string(key) + " is empty";
     }
-    if (stat(path.c_str(), &sb) != 0) {
+    if (!eb::platform_file_exists(path)) {
         return std::string("file not found (") + key + ")";
     }
-    if (!S_ISREG(sb.st_mode)) {
+    if (!eb::platform_is_regular_file(path)) {
         return std::string("not a regular file (") + key + ")";
     }
     return std::string();
@@ -502,7 +491,8 @@ const char * codes_source_name(eb::VoiceCodesSource s) {
     }
 }
 
-void load_tts(eb::GatewayContext & gw, eb::ReadyStatus & st, ggml_backend_dev_t gpu) {
+void load_tts(eb::GatewayContext & gw, eb::ReadyStatus & st, ggml_backend_dev_t gpu,
+              const eb::StreamPriorities & prios) {
     const eb::Settings & s = gw.settings;
     eb::TtsParams tp;
     tp.talker_path = s.tts_talker_gguf;
@@ -519,6 +509,9 @@ void load_tts(eb::GatewayContext & gw, eb::ReadyStatus & st, ggml_backend_dev_t 
         st.tts.state = eb::LoadState::Failed;
         st.tts.load_error = "Tts::load failed";
         return;
+    }
+    if (prios.supported) {
+        tts->set_stream_priorities(prios.tts_first, prios.tts_continue);
     }
     const std::vector<eb::VoiceSpec> & voices = gw.voices.voices();
     if (voices.empty()) {
@@ -650,6 +643,7 @@ void loader_main(eb::GatewayContext & gw) {
     // The first device query creates the CUDA context (≈ 236-250 MiB, PHASE9.md:428, 593); vram_mb is
     // measured after it, so it excludes the context (§4.2)
     ggml_backend_dev_t gpu = nullptr;
+    eb::StreamPriorities prios;
     if (asr_err.empty() || tts_err.empty() || (s.preempt && preempt_err.empty())) {
         eb::backend_init_once();
         gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -657,6 +651,14 @@ void loader_main(eb::GatewayContext & gw) {
             size_t total = 0;
             const size_t free = device_free(gpu, &total);
             EB_LOGI(kTag, "gpu %s: free %zu MiB of %zu MiB", ggml_backend_dev_description(gpu), free >> 20, total >> 20);
+            prios = eb::query_stream_priorities();
+            if (prios.supported) {
+                EB_LOGI(kTag,
+                        "cuda stream priorities range=[%d..%d] asr_final=%d preempt=%d tts_first=%d tts_continue=%d "
+                        "asr_spec=%d",
+                        prios.greatest, prios.least, prios.asr_final, prios.preempt, prios.tts_first,
+                        prios.tts_continue, prios.asr_speculative);
+            }
         } else {
             EB_LOGW(kTag, "no GPU device found");
         }
@@ -701,8 +703,15 @@ void loader_main(eb::GatewayContext & gw) {
         if (ok) {
             gw.asr = std::move(asr);
             // Phase 4 (D1): no early callback (the speculative cloud start is gone); AsrStream's own early
-            // pass stays, and a default-constructed EarlyFn is never called
-            gw.asr_stream = std::make_unique<eb::AsrStream>(*gw.asr);
+            // pass stays, and a default-constructed EarlyFn is never called.
+            // Phase 5: bind 5-tier hardware CUDA stream priorities (ASR final vs speculative/partial).
+            eb::AsrStreamParams sp;
+            if (prios.supported) {
+                sp.use_stream_priority = true;
+                sp.prio_final = prios.asr_final;
+                sp.prio_speculative = prios.asr_speculative;
+            }
+            gw.asr_stream = std::make_unique<eb::AsrStream>(*gw.asr, sp);
             st.asr.state = eb::LoadState::Loaded;
         } else {
             st.asr.state = eb::LoadState::Failed;
@@ -719,7 +728,7 @@ void loader_main(eb::GatewayContext & gw) {
         st.tts.state = eb::LoadState::Failed;
         st.tts.load_error = tts_err;
     } else {
-        load_tts(gw, st, gpu);
+        load_tts(gw, st, gpu, prios);
     }
     gw.publish_status(st);
 
@@ -755,6 +764,9 @@ void loader_main(eb::GatewayContext & gw) {
             st.preempt.load_s = seconds_since(t0);
             st.preempt.vram_mb = gpu ? mib_used(f0, device_free(gpu)) : 0;  // the ASR/TTS pattern
             if (ok && p) {
+                if (prios.supported) {
+                    p->set_stream_priority(prios.preempt);
+                }
                 const eb::PreemptInfo info = p->info();
                 gw.preempt = std::move(p);
                 st.preempt.state = eb::LoadState::Loaded;
@@ -800,17 +812,104 @@ void loader_main(eb::GatewayContext & gw) {
             st.asr.load_s, st.asr.vram_mb, st.tts.load_s, st.tts.vram_mb, st.vad.load_s, preempt_part);
 }
 
+// Optional systemd-style KEY=VALUE env file loader (--env-file PATH or ECHOBRIDGE_ENV_FILE).
+// Existing process environment variables always win (overwrite = false). Never logs values.
+bool load_env_file(const std::string & raw_path) {
+    const std::string path = eb::expand_user(raw_path);
+    std::ifstream f(path);
+    if (!f) {
+        fprintf(stderr, "echobridge-server: cannot open env file: %s\n", path.c_str());
+        return false;
+    }
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const std::string trimmed = eb::py_strip(line);
+        if (trimmed.empty() || trimmed[0] == '#') {
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            continue;
+        }
+        const std::string key = eb::py_strip(line.substr(0, eq));
+        if (key.empty() || key[0] == '#') {
+            continue;
+        }
+        std::string val = line.substr(eq + 1);
+        eb::set_env_var(key.c_str(), val.c_str(), false);
+    }
+    return true;
+}
+
+#ifdef _WIN32
+HANDLE g_win_stop_event = nullptr;
+std::atomic<int> g_win_ctrl_type{-1};
+
+BOOL WINAPI win_console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_win_ctrl_type.store((int) ctrl_type);
+            if (g_win_stop_event) {
+                SetEvent(g_win_stop_event);
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    // Parse optional --env-file PATH before reading env (handy on Windows without systemd EnvironmentFile=).
+    std::string env_file_arg;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--env-file") == 0 && i + 1 < argc) {
+            env_file_arg = argv[++i];
+        } else if (strncmp(argv[i], "--env-file=", 11) == 0) {
+            env_file_arg = argv[i] + 11;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("echobridge-server %s\n", kVersion);
+            return 0;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: echobridge-server [--env-file PATH] [--version]\n");
+            return 0;
+        }
+    }
+    if (env_file_arg.empty()) {
+        if (const char * ef = getenv("ECHOBRIDGE_ENV_FILE"); ef && *ef) {
+            env_file_arg = ef;
+        }
+    }
+    if (!env_file_arg.empty() && !load_env_file(env_file_arg)) {
+        return 2;
+    }
+
     // review R3: before any thread and any lookup (llm.h)
     const std::string res_options = eb::llm_process_init();
+#ifdef _WIN32
+    g_win_stop_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE);
+#else
     sigset_t sigs;
     sigemptyset(&sigs);
     sigaddset(&sigs, SIGINT);
     sigaddset(&sigs, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &sigs, nullptr);  // inherited by every thread started below
-    signal(SIGPIPE, SIG_IGN);
+#endif
+    eb::ignore_sigpipe();
 
     eb::Settings settings;
     try {
@@ -839,6 +938,17 @@ int main() {
     }
 
     httplib::Server svr;
+#ifndef _WIN32
+    // Phase 5 (PHASE9 §4.8): httplib's default_socket_options sets only SO_REUSEPORT on Linux, which does not
+    // cross TIME-WAIT left by a non-SO_REUSEPORT listener (e.g. Python cutover). Set SO_REUSEADDR too.
+    svr.set_socket_options([](socket_t sock) {
+        int yes = 1;
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&yes), sizeof(yes));
+#ifdef SO_REUSEPORT
+        setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char *>(&yes), sizeof(yes));
+#endif
+    });
+#endif
     // §4.3.7: first ping at 20 s, a dead client is cut at 40-45 s (close 1001 "pong timeout")
     svr.set_websocket_ping_interval(20);
     svr.set_websocket_max_missed_pongs(1);
@@ -859,9 +969,17 @@ int main() {
     Clock::time_point t_signal{};
     std::thread sig_thread([&] {
         int signo = 0;
+#ifdef _WIN32
+        if (!g_win_stop_event || WaitForSingleObject(g_win_stop_event, INFINITE) != WAIT_OBJECT_0 ||
+            listen_done.load()) {
+            return;
+        }
+        signo = g_win_ctrl_type.load();
+#else
         if (sigwait(&sigs, &signo) != 0 || listen_done.load()) {
             return;
         }
+#endif
         t_signal = Clock::now();
         signalled.store(true);
         EB_LOGI(kTag, "signal %d: shutting down", signo);
@@ -892,9 +1010,22 @@ int main() {
     svr.listen_after_bind();  // returns after stop() and after every handler returned (§4.12 step 3)
     listen_done.store(true);
     if (!signalled.load()) {
+#ifdef _WIN32
+        if (g_win_stop_event) {
+            SetEvent(g_win_stop_event);
+        }
+#else
         pthread_kill(sig_thread.native_handle(), SIGTERM);  // listen ended on its own: release the signal thread
+#endif
     }
     sig_thread.join();
+#ifdef _WIN32
+    SetConsoleCtrlHandler(win_console_ctrl_handler, FALSE);
+    if (g_win_stop_event) {
+        CloseHandle(g_win_stop_event);
+        g_win_stop_event = nullptr;
+    }
+#endif
     const auto t_listen = Clock::now();
     gw.shutting_down.store(true);
     // The loader stops between steps, but a model load in progress runs to its end.  Wait kLoaderGraceMs for
@@ -911,8 +1042,7 @@ int main() {
                 "waited %d ms for the loader)",
                 signalled.load() ? std::chrono::duration<double, std::milli>(t_listen - t_signal).count() : -1.0,
                 kLoaderGraceMs);
-        fflush(nullptr);
-        _exit(signalled.load() ? 0 : 1);
+        eb::platform_quick_exit(signalled.load() ? 0 : 1);
     }
     loader.join();
     const auto t_teardown = Clock::now();

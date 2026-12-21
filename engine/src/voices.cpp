@@ -13,6 +13,7 @@
 #include "voices.h"
 
 #include "asr_text.h"
+#include "platform.h"
 
 #include <openssl/evp.h>
 
@@ -21,12 +22,10 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
-
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace eb {
 
@@ -46,8 +45,30 @@ bool has_nul(const std::string & s) { return s.find('\0') != std::string::npos; 
 
 // ---- posixpath (Python 3.12 posixpath.py) ----
 
-// join(a, b), posixpath.py:71-98
+#ifdef _WIN32
+std::string norm_slashes(std::string s) {
+    std::replace(s.begin(), s.end(), '\\', '/');
+    return s;
+}
+
+bool is_win_drive_abs(const std::string & p) {
+    return p.size() >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':';
+}
+#endif
+
+// join(a, b), posixpath.py:71-98 (plus Windows drive-letter & backslash handling under _WIN32)
 std::string px_join(const std::string & a, const std::string & b) {
+#ifdef _WIN32
+    const std::string aa = norm_slashes(a);
+    const std::string bb = norm_slashes(b);
+    if (!bb.empty() && (bb[0] == '/' || is_win_drive_abs(bb))) {
+        return bb;
+    }
+    if (aa.empty() || aa.back() == '/') {
+        return aa + bb;
+    }
+    return aa + "/" + bb;
+#else
     if (!b.empty() && b[0] == '/') {
         return b;
     }
@@ -55,6 +76,7 @@ std::string px_join(const std::string & a, const std::string & b) {
         return a + b;
     }
     return a + "/" + b;
+#endif
 }
 
 // split(p), posixpath.py:100-110
@@ -70,8 +92,19 @@ void px_split(const std::string & p, std::string & head, std::string & tail) {
     }
 }
 
-// splitroot(p), posixpath.py:138-164: "", "/" or exactly "//"
-void px_splitroot(const std::string & p, std::string & root, std::string & rest) {
+// splitroot(p), posixpath.py:138-164: "", "/" or exactly "//" (plus Windows drive root under _WIN32)
+void px_splitroot(const std::string & p_in, std::string & root, std::string & rest) {
+#ifdef _WIN32
+    const std::string p = norm_slashes(p_in);
+    if (is_win_drive_abs(p)) {
+        const size_t n = (p.size() > 2 && p[2] == '/') ? 3 : 2;
+        root = p.substr(0, n);
+        rest = p.substr(n);
+        return;
+    }
+#else
+    const std::string & p = p_in;
+#endif
     if (p.empty() || p[0] != '/') {
         root.clear();
         rest = p;
@@ -123,6 +156,14 @@ std::string px_normpath(const std::string & path) {
 }
 
 std::string getcwd_str() {
+#ifdef _WIN32
+    std::error_code ec;
+    std::string cwd = std::filesystem::current_path(ec).generic_string();
+    if (ec) {
+        throw PyError(std::string("getcwd: ") + ec.message(), true);
+    }
+    return cwd;
+#else
     std::vector<char> buf(4096);
     while (!getcwd(buf.data(), buf.size())) {
         if (errno != ERANGE) {
@@ -131,16 +172,39 @@ std::string getcwd_str() {
         buf.resize(buf.size() * 2);
     }
     return buf.data();
+#endif
 }
 
 // abspath(p), posixpath.py:405-414
 std::string px_abspath(const std::string & p) {
+#ifdef _WIN32
+    if (p.size() >= 2 && p[1] == ':') {
+        std::string s = p;
+        std::replace(s.begin(), s.end(), '\\', '/');
+        return s;
+    }
+#endif
     if (p.empty() || p[0] != '/') {
         return px_normpath(px_join(getcwd_str(), p));
     }
     return px_normpath(p);
 }
 
+#ifdef _WIN32
+std::string px_realpath(const std::string & p) {
+    if (has_nul(p)) {
+        throw PyError("embedded null byte", false);
+    }
+    std::string norm = p;
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    std::error_code ec;
+    auto abs = std::filesystem::weakly_canonical(std::filesystem::path(norm), ec);
+    if (!ec) {
+        return abs.generic_string();
+    }
+    return px_abspath(norm);
+}
+#else
 // _joinrealpath(path, rest, strict=False, seen), posixpath.py:429-485
 std::pair<std::string, bool> joinrealpath(std::string path, std::string rest,
                                           std::map<std::string, std::optional<std::string>> & seen) {
@@ -210,6 +274,7 @@ std::string px_realpath(const std::string & p) {
     std::map<std::string, std::optional<std::string>> seen;
     return px_abspath(joinrealpath("", p, seen).first);
 }
+#endif
 
 // ---- pathlib (Python 3.12 pathlib.py) ----
 
@@ -252,12 +317,16 @@ std::string pp_parent(const std::string & p) {
 // Path.resolve(strict=False), pathlib.py:1228-1250: realpath, then a stat that turns ELOOP into
 // RuntimeError (realpath itself returns a loop unresolved)
 std::string pp_resolve(const std::string & p) {
+#ifdef _WIN32
+    return px_realpath(p);
+#else
     const std::string s = pp_norm(px_realpath(p));
     struct stat st;
     if (stat(s.c_str(), &st) != 0 && errno == ELOOP) {
         throw PyError("Symlink loop from " + s, false);
     }
     return s;
+#endif
 }
 
 // Path.is_file(), pathlib.py:886-899 with _IGNORED_ERRNOS (pathlib.py:45)
@@ -265,6 +334,9 @@ bool pp_is_file(const std::string & p) {
     if (has_nul(p)) {
         return false;  // "Non-encodable path": os.stat raises ValueError, is_file returns False
     }
+#ifdef _WIN32
+    return platform_is_regular_file(p);
+#else
     struct stat st;
     if (stat(p.c_str(), &st) == 0) {
         return S_ISREG(st.st_mode);
@@ -273,6 +345,7 @@ bool pp_is_file(const std::string & p) {
         return false;
     }
     throw PyError(p + ": " + strerror(errno), true);
+#endif
 }
 
 // os.path.expanduser: config.h expand_user, plus the ValueError pwd.getpwnam raises for a NUL in the
@@ -479,10 +552,18 @@ bool voice_id_ok(const std::string & id) {
 // _resolve_path, voices.py:291-295
 std::string resolve_path(const std::string & raw, const std::string & base) {
     const std::string expanded = py_expanduser(py_strip(raw));
+#ifdef _WIN32
+    const std::string norm = norm_slashes(expanded);
+    if (!norm.empty() && (norm[0] == '/' || is_win_drive_abs(norm))) {
+        return pp_norm(norm);  // absolute: normalized, never resolved
+    }
+    return pp_resolve(pp_join(base, pp_norm(norm)));
+#else
     if (!expanded.empty() && expanded[0] == '/') {
         return pp_norm(expanded);  // absolute: normalized, never resolved
     }
     return pp_resolve(pp_join(base, pp_norm(expanded)));
+#endif
 }
 
 // _read_ref_text, voices.py:298-306: "" for a missing file; OSError and UnicodeError give "" too
@@ -745,6 +826,11 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 
 // mkdir -p
 bool make_dirs(const std::string & dir) {
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(dir), ec);
+    return !ec && platform_is_dir(dir);
+#else
     for (size_t pos = 1; pos <= dir.size(); pos++) {
         if (pos == dir.size() || dir[pos] == '/') {
             if (mkdir(dir.substr(0, pos).c_str(), 0755) != 0 && errno != EEXIST) {
@@ -752,8 +838,8 @@ bool make_dirs(const std::string & dir) {
             }
         }
     }
-    struct stat st;
-    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    return platform_is_dir(dir);
+#endif
 }
 
 // the stored hash may have been written in either case
@@ -951,8 +1037,7 @@ VoiceCodes voice_codes_for(Tts * tts, const VoiceSpec & spec, const VoiceCodesOp
     // 1. the stored file next to the WAV, only for the WAV it was exported from (§4.11.2 step 1)
     if (opt.use_stored) {
         const std::string stored = pp_join(pp_parent(spec.ref_audio), spec.id + ".voice.json");
-        struct stat st;
-        if (stat(stored.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        if (platform_is_regular_file(stored)) {
             std::string text;
             Json j;
             bool parsed = false;
@@ -991,6 +1076,18 @@ VoiceCodes voice_codes_for(Tts * tts, const VoiceSpec & spec, const VoiceCodesOp
     std::string cache_file;
     {
         const std::string mmproj = expand_user(opt.mmproj_path);
+#ifdef _WIN32
+        struct _stat64 st;
+        std::error_code ec;
+        std::string real_str = mmproj.empty() ? std::string() : std::filesystem::canonical(std::filesystem::path(mmproj), ec).generic_string();
+        if (!real_str.empty() && !ec && _stat64(real_str.c_str(), &st) == 0) {
+            const int64_t mtime_ns = (int64_t) st.st_mtime * 1000000000LL;
+            cache_file = pp_join(expand_user(opt.cache_dir),
+                                 voice_codes_cache_key(wav, spec.ref_text, real_str, (uint64_t) st.st_size, mtime_ns) + ".voice.json");
+        } else if (opt.use_cache || opt.write_cache) {
+            note(r, spec.id, "no cache: the mmproj " + (mmproj.empty() ? std::string("path is empty") : mmproj + " is missing"));
+        }
+#else
         char * real = mmproj.empty() ? nullptr : realpath(mmproj.c_str(), nullptr);
         struct stat st;
         if (real && stat(real, &st) == 0) {
@@ -1001,11 +1098,11 @@ VoiceCodes voice_codes_for(Tts * tts, const VoiceSpec & spec, const VoiceCodesOp
             note(r, spec.id, "no cache: the mmproj " + (mmproj.empty() ? std::string("path is empty") : mmproj + " is missing"));
         }
         free(real);
+#endif
     }
     r.cache_file = cache_file;
     if (opt.use_cache && !cache_file.empty()) {
-        struct stat st;
-        if (stat(cache_file.c_str(), &st) == 0) {
+        if (platform_file_exists(cache_file)) {
             TtsVoice v;
             if (load_voice_file(cache_file, v) && v.ref_text == spec.ref_text && frames_of(v) > 0 && !v.spk.empty()) {
                 return done(VoiceCodesSource::Cache, std::move(v));
@@ -1026,9 +1123,9 @@ VoiceCodes voice_codes_for(Tts * tts, const VoiceSpec & spec, const VoiceCodesOp
     if (opt.write_cache && !cache_file.empty()) {
         // write then rename: a reader never sees half a file, and two writers of one key agree anyway
         const std::string dir = pp_parent(cache_file);
-        const std::string tmp = cache_file + ".tmp." + std::to_string(getpid());
-        if (!make_dirs(dir) || !save_voice_file(tmp, v) || rename(tmp.c_str(), cache_file.c_str()) != 0) {
-            unlink(tmp.c_str());
+        const std::string tmp = cache_file + ".tmp." + std::to_string(current_pid());
+        if (!make_dirs(dir) || !save_voice_file(tmp, v) || !platform_replace_file(tmp, cache_file)) {
+            platform_unlink(tmp);
             note(r, spec.id, "could not write the cache entry " + cache_file);
         } else {
             EB_LOGI(kTag, "voice %s: encoded %d reference frames, cached as %s", spec.id.c_str(), frames_of(v),

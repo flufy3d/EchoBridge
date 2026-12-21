@@ -19,8 +19,7 @@
 #include <string>
 #include <vector>
 
-#include <sys/stat.h>
-#include <unistd.h>
+#include "platform.h"
 
 namespace eb {
 namespace gwtool {
@@ -132,7 +131,7 @@ struct CaseScope {
         cwd = getcwd(buf, sizeof buf) ? buf : "";
         log_level = log_threshold().load();
         if (c.contains("home") && c["home"].is_string()) {
-            setenv("HOME", c["home"].get<std::string>().c_str(), 1);
+            eb::set_env_var("HOME", c["home"].get<std::string>().c_str(), true);
         }
         if (c.contains("cwd") && c["cwd"].is_string() && chdir(c["cwd"].get<std::string>().c_str()) != 0) {
             throw std::runtime_error("cannot chdir to " + c["cwd"].get<std::string>());
@@ -140,9 +139,9 @@ struct CaseScope {
     }
     ~CaseScope() {
         if (had_home) {
-            setenv("HOME", home.c_str(), 1);
+            eb::set_env_var("HOME", home.c_str(), true);
         } else {
-            unsetenv("HOME");
+            eb::unset_env_var("HOME");
         }
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
             fprintf(stderr, "selftest: cannot return to %s\n", cwd.c_str());
@@ -330,13 +329,12 @@ int check_registry() {
     const double ms = ms_since(t0);
     Json voices = Json::array();
     for (const auto & v : reg.voices()) {
-        struct stat st;
         size_t chars = 0;
         for (unsigned char c : v.ref_text) {
             chars += (c & 0xC0) != 0x80;  // code points, not bytes (interfaces §3)
         }
         voices.push_back(Json{{"id", v.id}, {"ref_audio", v.ref_audio},
-                              {"ref_audio_exists", stat(v.ref_audio.c_str(), &st) == 0 && S_ISREG(st.st_mode)},
+                              {"ref_audio_exists", eb::platform_is_regular_file(v.ref_audio)},
                               {"ref_text_chars", chars}, {"default", v.is_default}});
     }
     print(Json{{"mode", "registry"}, {"load_ms", ms}, {"source_path", reg.source_path()}, {"default", reg.default_id()},
@@ -481,7 +479,10 @@ namespace {
 
 // Never called.  References every function of config.h and voices.h, so a missing definition fails the
 // link (interfaces §2 "Link probes").
-__attribute__((used)) void link_probe(eb::Tts * tts) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((used))
+#endif
+void link_probe(eb::Tts * tts) {
     using namespace eb;
     const Settings s = Settings::from_env(Settings::Mode::Tool, [](const char *) -> const char * { return nullptr; });
     (void) s.asr_context();

@@ -39,7 +39,7 @@
 #include "voices.h"
 #include "wav.h"
 
-#include <unistd.h>
+#include "platform.h"
 
 #include <algorithm>
 #include <array>
@@ -160,7 +160,7 @@ private:
                 Json j = {{"check", "watchdog"}, {"pass", false}, {"hang", label_}};
                 printf("%s\n", j.dump().c_str());
                 fflush(stdout);
-                _exit(3);
+                eb::platform_quick_exit(3);
             }
         }
     }

@@ -1074,8 +1074,8 @@ def warm(path: str) -> float:
 
 # The server's defaults (engine/src/config.h:249-253), used when the env file does not set the key
 MODEL_DEFAULTS = {
-    "ECHOBRIDGE_ASR_GGUF": "~/models/echobridge/qwen3asr-0.6b-text-bf16.gguf",
-    "ECHOBRIDGE_ASR_MMPROJ_GGUF": "~/models/echobridge/qwen3asr-0.6b-mmproj-f16.gguf",
+    "ECHOBRIDGE_ASR_GGUF": "~/models/echobridge/qwen3asr-0.6b-text-q8_0.gguf",
+    "ECHOBRIDGE_ASR_MMPROJ_GGUF": "~/models/echobridge/qwen3asr-0.6b-mmproj-q8_0.gguf",
     "ECHOBRIDGE_TTS_TALKER_GGUF": "~/models/echobridge/qwen3tts-0.6b-talker-q8_0.gguf",
     "ECHOBRIDGE_TTS_MMPROJ_GGUF": "~/models/echobridge/qwen3tts-0.6b-mmproj-q8_0.gguf",
     "ECHOBRIDGE_VAD_GGUF": "~/models/echobridge/silero-vad-6.2.3-f32.gguf",

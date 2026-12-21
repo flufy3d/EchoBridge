@@ -256,6 +256,10 @@ bool AsrStream::final(const int16_t * pcm, size_t n, AsrResult & out, uint64_t s
         // the speculative pass is this final's: owned by final() from here, so a begin() meanwhile keeps it
         const uint64_t id = spec_.job_id;
         finals_[id] = spec_;
+        if (params_.use_stream_priority && running_id_ == id) {
+            // Promote an in-flight speculative pass to ASR-final hardware CUDA priority immediately.
+            active_prio_.store(params_.prio_final, std::memory_order_relaxed);
+        }
         if (pending_ && pending_->id == id) {
             final_jobs_.push_back(std::move(*pending_));
             pending_.reset();
@@ -348,6 +352,10 @@ void AsrStream::run() {
                 fit->second.state = Slot::Running;
                 fit->second.draft_len = (int) job.draft.size();
             }
+            if (params_.use_stream_priority) {
+                const bool high = (job.kind == Kind::Final) || (fit != finals_.end());
+                active_prio_.store(high ? params_.prio_final : params_.prio_speculative, std::memory_order_relaxed);
+            }
             if (job.kind == Kind::Early && spec_.job_id == job.id) {
                 spec_.state = Slot::Running;
                 spec_.draft_len = (int) job.draft.size();
@@ -373,7 +381,8 @@ void AsrStream::run() {
             // and the session sends its ASR error
             bool threw = true;
             try {
-                ok = asr_->transcribe(job.pcm.data(), job.pcm.size(), req, res, &ast, &cancel_flag_);
+                const std::atomic<int32_t> * prio_ptr = params_.use_stream_priority ? &active_prio_ : nullptr;
+                ok = asr_->transcribe(job.pcm.data(), job.pcm.size(), req, res, &ast, &cancel_flag_, nullptr, prio_ptr);
                 threw = false;
             } catch (const std::exception & e) {
                 fprintf(stderr, "AsrStream: transcribe threw: %s\n", e.what());

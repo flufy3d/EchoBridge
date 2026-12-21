@@ -1092,7 +1092,7 @@ int llm_main(int argc, char ** argv) {
     EB_LOGD("llm", "resolver RES_OPTIONS=%s", res_options.c_str());
     // As in the gateway process (llm.h LlmClient precondition): without this, a close() that lands while
     // a stream writes its request kills the tool with SIGPIPE (seen in race_close_start under TSan).
-    signal(SIGPIPE, SIG_IGN);
+    eb::ignore_sigpipe();
     if (a.mode == "body") return mode_body(a);
     if (a.mode == "sse") return mode_sse(a);
     if (a.mode == "unit") return mode_unit();

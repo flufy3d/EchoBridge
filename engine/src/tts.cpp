@@ -80,6 +80,25 @@ struct Tts::Impl {
     mtmd_context * mctx = nullptr;
     mtmd_helper_gen_audio * gen = nullptr;
     int sample_rate = 24000;
+    bool use_stream_priority = false;
+    int32_t prio_first_chunk = 0;
+    int32_t prio_continue = 0;
+    bool has_applied_prio = false;
+    int32_t cur_prio = 0;
+
+    void apply_priority(int32_t prio) {
+        if (!use_stream_priority || (has_applied_prio && cur_prio == prio)) {
+            return;
+        }
+        has_applied_prio = true;
+        cur_prio = prio;
+        if (lctx) {
+            llama_set_stream_priority(lctx, prio);
+        }
+        if (mctx) {
+            mtmd_set_stream_priority(mctx, prio);
+        }
+    }
 
     struct VoiceClip {
         std::string text;
@@ -118,8 +137,9 @@ bool Tts::load(const TtsParams & params) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = (uint32_t) params.n_ctx;
     cp.n_batch         = (uint32_t) params.n_batch;
-    cp.n_ubatch        = (uint32_t) params.n_batch;
+    cp.n_ubatch        = (uint32_t) params.n_ubatch;
     cp.n_seq_max       = 1;
+    cp.n_outputs_max   = (uint32_t) params.n_outputs_max;
     cp.n_threads       = params.n_threads;
     cp.n_threads_batch = params.n_threads;
     cp.embeddings      = true;  // the code predictor reads the talker's last hidden state
@@ -154,6 +174,18 @@ bool Tts::load(const TtsParams & params) {
         return false;
     }
     return true;
+}
+
+void Tts::set_stream_priorities(int32_t first_chunk_prio, int32_t continue_prio) {
+    impl->use_stream_priority = true;
+    impl->prio_first_chunk = first_chunk_prio;
+    impl->prio_continue = continue_prio;
+    impl->has_applied_prio = false;
+    impl->apply_priority(first_chunk_prio);
+}
+
+int32_t Tts::get_stream_priority() const {
+    return impl->lctx ? llama_get_stream_priority(impl->lctx) : 0;
 }
 
 bool Tts::encode_voice(const std::string & id, const std::string & clip_path, const std::string & ref_text,
@@ -244,6 +276,7 @@ bool Tts::synthesize(const std::string & text, const std::string & voice, const 
         return false;
     }
     const TtsParams & p = impl->params;
+    impl->apply_priority(impl->prio_first_chunk);
 
     mtmd_helper_gen_audio_inp inp = mtmd_helper_gen_audio_inp_default();
     inp.stream           = true;
@@ -290,11 +323,16 @@ bool Tts::synthesize(const std::string & text, const std::string & voice, const 
         }
         st.chunk_ms.push_back((float) ms_since(tf));
         if (n > 0) {
-            if (st.samples == 0) {
+            const bool was_first = (st.samples == 0);
+            if (was_first) {
                 st.first_chunk_ms = ms_since(t0);
             }
             st.samples += n;
             on_chunk(reinterpret_cast<const float *>(data), (size_t) n);
+            if (was_first) {
+                // Phase 5: drop from TTS first-chunk priority to subsequent-frame priority once first audio is out.
+                impl->apply_priority(impl->prio_continue);
+            }
         }
         return true;
     };

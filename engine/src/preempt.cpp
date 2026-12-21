@@ -553,6 +553,18 @@ PreemptInfo Preempt::info() const {
     return impl_->published;
 }
 
+void Preempt::set_stream_priority(int32_t cuda_prio) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (impl_->ctx) {
+        llama_set_stream_priority(impl_->ctx, cuda_prio);
+    }
+}
+
+int32_t Preempt::get_stream_priority() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->ctx ? llama_get_stream_priority(impl_->ctx) : 0;
+}
+
 const char * preempt_stop_name(PreemptStop s) {
     switch (s) {
         case PreemptStop::Punct: return "punct";

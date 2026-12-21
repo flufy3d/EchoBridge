@@ -462,11 +462,15 @@ std::vector<ToolCall> SseParser::tool_calls() const {
 // ---- client ---------------------------------------------------------------------------------------
 
 std::string llm_process_init() {
+#ifdef _WIN32
+    return std::string("windows-native");
+#else
     // review R3: glibc reads RES_OPTIONS when a thread's resolver context is set up, so this must run
     // before the first lookup (and, being setenv, before any thread)
     setenv("RES_OPTIONS", kLlmResOptions, 0);
     const char * v = getenv("RES_OPTIONS");
     return v ? std::string(v) : std::string();
+#endif
 }
 
 LlmClient::LlmClient(const Settings & s, std::string session_id)

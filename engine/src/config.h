@@ -10,6 +10,7 @@
 // read-only afterwards; copies are cheap and may be handed to any thread.  No locks.
 
 #include "asr_text.h"
+#include "platform.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -21,12 +22,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#include <cerrno>
-
-#include <pwd.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 namespace eb {
 
@@ -73,16 +68,17 @@ inline void log_printf(LogLevel level, const char * tag, const char * fmt, ...) 
     va_start(ap, fmt);
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
+    std::time_t sec = 0;
+    int ms = 0;
+    current_time_ms(sec, ms);
     struct tm tmv;
-    localtime_r(&tv.tv_sec, &tmv);
+    local_time(sec, &tmv);
     char ts[32];
     strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tmv);
     const char * lv = level == LogLevel::Debug ? "DEBUG" : level == LogLevel::Info ? "INFO"
                     : level == LogLevel::Warning ? "WARNING" : "ERROR";
     char line[2304];
-    const int n = snprintf(line, sizeof line, "%s.%03d %s %s: %s\n", ts, (int) (tv.tv_usec / 1000), lv, tag, msg);
+    const int n = snprintf(line, sizeof line, "%s.%03d %s %s: %s\n", ts, ms, lv, tag, msg);
     if (n > 0) {
         fwrite(line, 1, (size_t) n < sizeof line ? (size_t) n : sizeof line - 1, stderr);
     }
@@ -101,6 +97,27 @@ inline std::string expand_user(const std::string & p) {
     if (p.empty() || p[0] != '~') {
         return p;
     }
+#ifdef _WIN32
+    size_t i = p.find_first_of("/\\", 1);
+    if (i == std::string::npos) {
+        i = p.size();
+    }
+    if (i != 1) {
+        return p;  // ~otheruser not supported on Windows
+    }
+    const char * env_home = getenv("HOME");
+    if (!env_home || !*env_home) {
+        env_home = getenv("USERPROFILE");
+    }
+    if (!env_home || !*env_home) {
+        return p;
+    }
+    std::string home = env_home;
+    while (!home.empty() && (home.back() == '/' || home.back() == '\\')) {
+        home.pop_back();
+    }
+    return home + p.substr(i);
+#else
     size_t i = p.find('/', 1);
     if (i == std::string::npos) {
         i = p.size();
@@ -133,6 +150,7 @@ inline std::string expand_user(const std::string & p) {
     }
     std::string out = home + p.substr(i);
     return out.empty() ? std::string("/") : out;
+#endif
 }
 
 // ---- settings (§4.1.1-3) -------------------------------------------------------------------------
@@ -254,8 +272,8 @@ struct Settings {
     // New GGUF paths (§4.1.2; new names required, §0 Config); from_env expands "~"
     std::string tts_talker_gguf = "~/models/echobridge/qwen3tts-0.6b-talker-q8_0.gguf";   // TTS_TALKER_GGUF
     std::string tts_mmproj_gguf = "~/models/echobridge/qwen3tts-0.6b-mmproj-q8_0.gguf";   // TTS_MMPROJ_GGUF
-    std::string asr_gguf = "~/models/echobridge/qwen3asr-0.6b-text-bf16.gguf";            // ASR_GGUF
-    std::string asr_mmproj_gguf = "~/models/echobridge/qwen3asr-0.6b-mmproj-f16.gguf";    // ASR_MMPROJ_GGUF
+    std::string asr_gguf = "~/models/echobridge/qwen3asr-0.6b-text-q8_0.gguf";            // ASR_GGUF (Phase 5 P5-D1)
+    std::string asr_mmproj_gguf = "~/models/echobridge/qwen3asr-0.6b-mmproj-q8_0.gguf";   // ASR_MMPROJ_GGUF (Phase 5 P5-D1)
     std::string vad_gguf = "~/models/echobridge/silero-vad-6.2.3-f32.gguf";               // VAD_GGUF
     std::string preempt_gguf = "~/models/echobridge/qwen3-0.6b-q4_k_m.gguf";  // PREEMPT_GGUF (C++ only)
 
