@@ -1342,6 +1342,8 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
         std::string phrase;
         if (gw_.preempt) {
             // Hop 0's phrase, without Session::mu (F24).  The deadline counts from t_completed (F36).
+            // Feed only the user's latest utterance (no prev_assistant injection) so the small local
+            // preempt model never gets attention-hijacked into repeating the previous turn's opening.
             rec.enabled = true;
             PreemptContext pctx;
             {
@@ -1349,17 +1351,6 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
                 pctx.system_prompt = preempt_system_prompt_;
                 pctx.persona = preempt_persona_;
                 pctx.recent_phrases = recent_preempt_phrases_;
-            }
-            for (size_t i = recent_turns.size(); i > 0; --i) {
-                std::string prev = py_strip(recent_turns[i - 1].assistant);
-                if (!prev.empty()) {
-                    constexpr size_t kPrevMaxCp = 40;
-                    if (cp_len(prev) > kPrevMaxCp) {
-                        prev = cp_prefix(prev, kPrevMaxCp);
-                    }
-                    pctx.prev_assistant = std::move(prev);
-                    break;
-                }
             }
             try {
                 rec.r = gw_.preempt->generate(transcript, &cur->cancel,
