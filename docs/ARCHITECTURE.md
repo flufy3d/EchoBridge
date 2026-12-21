@@ -160,6 +160,6 @@ ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbo
 python scripts/bench_gateway.py --turns 30 --voice-cancels 5 --out var/bench/e2e_30.json
 
 # Continuous soak test (FakeLLM + full 4-model engine)
-python scripts/soak_1h.py --cmd E:\build\echobridge-win\echobridge-server.exe \
+python scripts/soak_1h.py --cmd E:\Projects\EchoBridge\build\win\echobridge-server.exe \
   --env-file E:\EchoBridge\config\echobridge.env --duration-s 3600
 ```

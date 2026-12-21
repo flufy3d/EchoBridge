@@ -50,7 +50,7 @@ and GGUF conversion utilities.
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 
 # 2. Run interactively with your env file
-E:\build\echobridge-win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
+E:\Projects\EchoBridge\build\win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
 
 # 3. Install logon auto-start task & check status
 powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1 -StartNow
@@ -93,7 +93,7 @@ ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbo
 python scripts/bench_gateway.py --turns 30 --voice-cancels 5 --out var/bench/e2e_30.json
 
 # 1-hour continuous FakeLLM soak (VRAM + RSS + latency drift)
-python scripts/soak_1h.py --cmd E:\build\echobridge-win\echobridge-server.exe \
+python scripts/soak_1h.py --cmd E:\Projects\EchoBridge\build\win\echobridge-server.exe \
   --env-file E:\EchoBridge\config\echobridge.env --duration-s 3600
 ```
 

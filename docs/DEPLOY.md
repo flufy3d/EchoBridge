@@ -45,7 +45,7 @@ EchoBridge 为**单进程 C++/CUDA 引擎**，四个本地模型与云端 LLM �
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 ```
 
-产物位于 `E:\build\echobridge-win\echobridge-server.exe`，同目录已自动拷贝全部运行时 DLL（`llama.dll`、`mtmd.dll`、`ggml*.dll`、`cudart64_*.dll`、`cublas*.dll`、`libssl-3-x64.dll`、`libcrypto-3-x64.dll`）。
+产物位于 `E:\Projects\EchoBridge\build\win\echobridge-server.exe`（`build/` 已在 `.gitignore` 中忽略），同目录已自动拷贝全部运行时 DLL（`llama.dll`、`mtmd.dll`、`ggml*.dll`、`cudart64_*.dll`、`cublas*.dll`、`libssl-3-x64.dll`、`libcrypto-3-x64.dll`）。
 
 ### 3.2 配置文件
 
@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 
 ```powershell
 # 前台测试运行（Ctrl+C 优雅退出）
-E:\build\echobridge-win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
+E:\Projects\EchoBridge\build\win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
 
 # 注册登录自动启动任务（无需管理员权限，自动清理旧 WSL 任务）
 powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1 -StartNow

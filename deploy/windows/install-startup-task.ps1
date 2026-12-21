@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1
 param(
-    [string]$Bin      = "E:\build\echobridge-win\echobridge-server.exe",
+    [string]$Bin      = "",
     [string]$EnvFile  = "E:\EchoBridge\config\echobridge.env",
     [string]$LogFile  = "E:\EchoBridge\logs\server.log",
     [string]$TaskName = "EchoBridge Server",
@@ -11,6 +11,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if (-not $Bin) { $Bin = Join-Path $root "build\win\echobridge-server.exe" }
 $starter = Join-Path $root "deploy\windows\start-echobridge.ps1"
 if (-not (Test-Path -LiteralPath $starter)) {
     throw "starter script missing: $starter"

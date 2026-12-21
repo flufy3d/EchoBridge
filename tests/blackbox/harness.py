@@ -859,7 +859,7 @@ class Gateway:
                 parts[0] = os.path.expanduser(parts[0])
             return parts
         if os.name == "nt":
-            return [r"E:\build\echobridge-win\echobridge-server.exe"]
+            return [str(ROOT / "build" / "win" / "echobridge-server.exe")]
         return [str(Path.home() / "build/echobridge/echobridge-server")]
 
     def start(self, timeout: float | None = None, wait: str = "readyz") -> "Gateway":

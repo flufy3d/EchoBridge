@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File deploy\windows\start-echobridge.ps1
 param(
-    [string]$Bin     = "E:\build\echobridge-win\echobridge-server.exe",
+    [string]$Bin     = "",
     [string]$EnvFile = "E:\EchoBridge\config\echobridge.env",
     [string]$LogFile = "E:\EchoBridge\logs\server.log",
     [int]$RestartDelaySec = 3,
@@ -11,6 +11,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if (-not $Bin) { $Bin = Join-Path $root "build\win\echobridge-server.exe" }
 
 if (-not (Test-Path -LiteralPath $Bin)) {
     throw "echobridge-server.exe not found: $Bin (build via scripts\build_windows.ps1)"

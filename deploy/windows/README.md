@@ -11,8 +11,10 @@ on an RTX 3070 8 GB, starting in **~7 s** with zero WSL overhead.
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 ```
 
-Produces `E:\build\echobridge-win\echobridge-server.exe` and stages all required
-llama.cpp / CUDA / OpenSSL 3 DLLs alongside it.
+Produces `E:\Projects\EchoBridge\build\win\echobridge-server.exe` (under the
+gitignored `build/` directory) and stages all required llama.cpp / CUDA /
+OpenSSL 3 DLLs alongside it. Local build toolchains live under
+`build/tools/`.
 
 ## 2. Stage models, voices, and config
 
@@ -32,7 +34,7 @@ llama.cpp / CUDA / OpenSSL 3 DLLs alongside it.
 
 ```powershell
 # Interactive test run:
-E:\build\echobridge-win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
+E:\Projects\EchoBridge\build\win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
 
 # Install logon auto-start task (replaces legacy WSL tasks):
 powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1 -StartNow

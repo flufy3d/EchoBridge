@@ -8,10 +8,10 @@
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -SkipFork
 #>
 param(
-    [string]$LlamaDir      = "E:\Projects\llama.cpp",
-    [string]$LlamaBuildDir = "E:\Projects\llama.cpp\build-win-cuda",
-    [string]$BuildDir      = "E:\build\echobridge-win",
-    [string]$CudaRoot      = "E:\build-tools\eb-cuda-sdk",
+    [string]$LlamaDir      = "",
+    [string]$LlamaBuildDir = "",
+    [string]$BuildDir      = "",
+    [string]$CudaRoot      = "",
     [string]$OpenSslRoot   = "E:\Users\JamesChen\anaconda3\envs\game_ai\Library",
     [string]$CudaArch      = "86",
     [switch]$SkipFork,
@@ -21,6 +21,12 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $EngineDir = Join-Path $RepoRoot "engine"
+
+# Build outputs and local toolchains live under the repo's gitignored build/ directory.
+if (-not $LlamaDir)      { $LlamaDir      = Join-Path (Split-Path -Parent $RepoRoot) "llama.cpp" }
+if (-not $LlamaBuildDir) { $LlamaBuildDir = Join-Path $LlamaDir "build-win-cuda" }
+if (-not $BuildDir)      { $BuildDir      = Join-Path $RepoRoot "build\win" }
+if (-not $CudaRoot)      { $CudaRoot      = Join-Path $RepoRoot "build\tools\eb-cuda-sdk" }
 
 # Locate VS 2022 Build Environment (vcvars64.bat)
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
