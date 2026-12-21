@@ -123,6 +123,43 @@ std::string MemoryEngine::format_user_with_recalled(const std::string & user_tex
            recalled_block + "\n\n" + user_text;
 }
 
+std::string MemoryEngine::format_recent_turn_user(const std::string & user_text,
+                                                  const std::string & tool_text,
+                                                  size_t max_tool_chars) {
+    if (tool_text.empty()) {
+        return user_text;
+    }
+    // Neutralize XML tags and truncate by UTF-8 codepoints, matching MemKernel::format_turn_user_content().
+    std::string safe;
+    safe.reserve(tool_text.size());
+    for (char c : tool_text) {
+        if (c == '<') {
+            safe += "&lt;";
+        } else if (c == '>') {
+            safe += "&gt;";
+        } else {
+            safe.push_back(c);
+        }
+    }
+    size_t cp_cnt = 0;
+    size_t byte_end = 0;
+    while (byte_end < safe.size() && cp_cnt < max_tool_chars) {
+        const unsigned char c = static_cast<unsigned char>(safe[byte_end]);
+        const size_t step = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+        if (byte_end + step > safe.size()) {
+            break;
+        }
+        byte_end += step;
+        ++cp_cnt;
+    }
+    safe.resize(byte_end);
+    const std::string wrapped = "<tool_response>\n" + safe + "\n</tool_response>";
+    if (user_text.empty()) {
+        return wrapped;
+    }
+    return user_text + "\n\n" + wrapped;
+}
+
 std::string MemoryEngine::local_date_ymd() {
     std::time_t sec = 0;
     int ms = 0;
@@ -237,16 +274,6 @@ bool MemoryEngine::verify_snapshot_invariants(const std::string & npz_path, std:
     }
     mk_store_destroy(st);
     return rc == MK_OK;
-}
-
-bool MemoryEngine::inspect_snapshot_pressure(const std::string & npz_path, double & out_pressure) {
-    std::string err;
-    double p = 0.0;
-    if (!verify_snapshot_invariants(npz_path, &err, &p)) {
-        return false;
-    }
-    out_pressure = p;
-    return true;
 }
 
 void MemoryEngine::recall_worker_loop() {
@@ -374,7 +401,7 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
     sess_cfg.max_recalled_items = s.memkernel_max_recalled_items;
     sess_cfg.read_token_budget = s.memkernel_read_token_budget;
     sess_cfg.auto_sleep_enabled = true;
-    sess_cfg.auto_sleep_min_turns = 40;
+    sess_cfg.auto_sleep_min_turns = 8;
     sess_cfg.auto_sleep_pressure = 0.85;
     sess_cfg.auto_sleep_idle_seconds = 300.0;
 
@@ -397,12 +424,10 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
         if (rc == MK_OK) {
             store_state_ = "loaded";
             load_or_init_epoch_date(store_path_);
-            double p = 0.0;
-            if (inspect_snapshot_pressure(store_path_, p)) {
-                cached_pressure_.store(p, std::memory_order_relaxed);
-            }
+            const double p = mk_session_pressure(sess_);
+            cached_pressure_.store(p, std::memory_order_relaxed);
             EB_LOGI(kTag, "loaded memory store path=%s epoch=%s pressure=%.4f", store_path_.c_str(),
-                    epoch_ymd_.c_str(), cached_pressure_.load(std::memory_order_relaxed));
+                    epoch_ymd_.c_str(), p);
         } else {
             const std::string err_msg = mk_last_error();
             const std::string backup_path = store_path_ + ".corrupt." + timestamp_suffix();
@@ -480,37 +505,21 @@ void MemoryEngine::shutdown() {
     }
     mk_session_resume(sess_);
     const auto t0 = Clock::now();
-    // Flush any remaining turns held in MemKernel's recent_turns_ / pending_flush_ window
-    // before saving, so short sessions and the final turns before shutdown are never lost.
+    // Flush any remaining turns held in MemKernel's live window / pending_flush_ before saving,
+    // without advancing the calendar day or triggering heavy sleep consolidation.
     if (ingest_total_.load(std::memory_order_relaxed) > 0) {
-        mk_status_t erc = mk_session_end_session(sess_);
-        if (erc != MK_OK) {
-            write_llm_errors_.fetch_add(1, std::memory_order_relaxed);
-            EB_LOGW(kTag, "mk_session_end_session during shutdown reported rc=%d: %s", (int) erc, mk_last_error());
+        mk_status_t frc = mk_session_flush(sess_, true);
+        if (frc != MK_OK) {
+            EB_LOGW(kTag, "mk_session_flush during shutdown reported rc=%d: %s", (int) frc, mk_last_error());
         }
     }
     mk_status_t drc = mk_session_drain(sess_);
     if (drc != MK_OK) {
-        write_llm_errors_.fetch_add(1, std::memory_order_relaxed);
         EB_LOGW(kTag, "mk_session_drain during shutdown reported rc=%d: %s", (int) drc, mk_last_error());
     }
     if (!store_path_.empty()) {
-        ensure_parent_dir(store_path_);
-        const std::string tmp = store_path_ + ".tmp";
-        mk_status_t src = mk_session_save(sess_, tmp.c_str());
-        if (src == MK_OK) {
-            if (platform_replace_file(tmp, store_path_)) {
-                save_total_.fetch_add(1, std::memory_order_relaxed);
-                EB_LOGI(kTag, "saved memory store on shutdown path=%s ms=%.1f", store_path_.c_str(), ms_since(t0));
-            } else {
-                save_errors_.fetch_add(1, std::memory_order_relaxed);
-                platform_unlink(tmp);
-                EB_LOGW(kTag, "atomic replace failed saving %s on shutdown", store_path_.c_str());
-            }
-        } else {
-            save_errors_.fetch_add(1, std::memory_order_relaxed);
-            platform_unlink(tmp);
-            EB_LOGW(kTag, "mk_session_save on shutdown failed rc=%d: %s", (int) src, mk_last_error());
+        if (save_snapshot_locked("shutdown")) {
+            EB_LOGI(kTag, "saved memory store on shutdown path=%s ms=%.1f", store_path_.c_str(), ms_since(t0));
         }
     }
     mk_session_destroy(sess_);
@@ -579,6 +588,35 @@ MemoryRecallOut MemoryEngine::recall(const std::string & query, bool record_hits
     return out;
 }
 
+std::vector<MemoryRecentTurn> MemoryEngine::recent_turns() const {
+    std::vector<MemoryRecentTurn> out;
+    if (!ready() || !sess_) {
+        return out;
+    }
+    mk_recent_turn_t * raw = nullptr;
+    size_t n = 0;
+    mk_status_t rc = mk_session_get_recent_turns(sess_, &raw, &n);
+    if (rc != MK_OK) {
+        EB_LOGW(kTag, "mk_session_get_recent_turns failed rc=%d: %s", (int) rc, mk_last_error());
+        return out;
+    }
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        MemoryRecentTurn t;
+        t.day = raw[i].day;
+        if (raw[i].user) t.user = raw[i].user;
+        if (raw[i].assistant) t.assistant = raw[i].assistant;
+        if (raw[i].tool) t.tool = raw[i].tool;
+        out.push_back(std::move(t));
+    }
+    mk_recent_turns_free(raw, n);
+    return out;
+}
+
+bool MemoryEngine::has_unflushed_recent_turns() const {
+    return !recent_turns().empty();
+}
+
 double MemoryEngine::pause() {
     if (!ready() || !sess_) {
         return 0.0;
@@ -638,17 +676,9 @@ void MemoryEngine::ingest_turn(const std::string & user_text, const std::string 
     }
 }
 
-bool MemoryEngine::drain_and_save() {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!ready() || !sess_ || store_path_.empty()) {
+bool MemoryEngine::save_snapshot_locked(const char * reason) {
+    if (!sess_ || store_path_.empty()) {
         return false;
-    }
-    // Drain first so any background LLM extraction/sleep error is logged and cleared before
-    // mk_session_save() (which calls drain() internally and would otherwise abort the save).
-    mk_status_t drc = mk_session_drain(sess_);
-    if (drc != MK_OK) {
-        write_llm_errors_.fetch_add(1, std::memory_order_relaxed);
-        EB_LOGW(kTag, "background memory write error observed on drain rc=%d: %s", (int) drc, mk_last_error());
     }
     ensure_parent_dir(store_path_);
     const std::string tmp = store_path_ + ".tmp";
@@ -656,23 +686,74 @@ bool MemoryEngine::drain_and_save() {
     if (src != MK_OK) {
         save_errors_.fetch_add(1, std::memory_order_relaxed);
         platform_unlink(tmp);
-        EB_LOGW(kTag, "mk_session_save failed rc=%d: %s", (int) src, mk_last_error());
+        EB_LOGW(kTag, "mk_session_save (%s) failed rc=%d: %s", reason, (int) src, mk_last_error());
         return false;
     }
     if (!platform_replace_file(tmp, store_path_)) {
         save_errors_.fetch_add(1, std::memory_order_relaxed);
         platform_unlink(tmp);
-        EB_LOGW(kTag, "atomic replace failed for %s", store_path_.c_str());
+        EB_LOGW(kTag, "atomic replace failed (%s) for %s", reason, store_path_.c_str());
         return false;
     }
     save_total_.fetch_add(1, std::memory_order_relaxed);
-    double p = 0.0;
-    if (inspect_snapshot_pressure(store_path_, p)) {
-        cached_pressure_.store(p, std::memory_order_relaxed);
+    const double p = mk_session_pressure(sess_);
+    cached_pressure_.store(p, std::memory_order_relaxed);
+    return true;
+}
+
+bool MemoryEngine::drain_and_save() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!ready() || !sess_ || store_path_.empty()) {
+        return false;
+    }
+    mk_status_t drc = mk_session_drain(sess_);
+    if (drc != MK_OK) {
+        EB_LOGW(kTag, "background memory write error observed on drain rc=%d: %s", (int) drc, mk_last_error());
+    }
+    if (!save_snapshot_locked("periodic")) {
+        return false;
     }
     EB_LOGI(kTag, "periodic memory save ok path=%s pressure=%.4f", store_path_.c_str(),
             cached_pressure_.load(std::memory_order_relaxed));
     return true;
+}
+
+bool MemoryEngine::flush_and_save(bool include_window) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!ready() || !sess_ || store_path_.empty()) {
+        return false;
+    }
+    const auto t0 = Clock::now();
+    mk_status_t frc = mk_session_flush(sess_, include_window);
+    if (frc != MK_OK) {
+        EB_LOGW(kTag, "mk_session_flush(include_window=%d) failed rc=%d: %s", include_window ? 1 : 0, (int) frc,
+                mk_last_error());
+    }
+    if (!save_snapshot_locked("idle-flush")) {
+        return false;
+    }
+    EB_LOGI(kTag, "idle memory flush & save ok include_window=%d path=%s pressure=%.4f ms=%.1f",
+            include_window ? 1 : 0, store_path_.c_str(), cached_pressure_.load(std::memory_order_relaxed),
+            ms_since(t0));
+    return true;
+}
+
+bool MemoryEngine::sleep_and_save() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!ready() || !sess_ || store_path_.empty()) {
+        return false;
+    }
+    const auto t0 = Clock::now();
+    mk_status_t src = mk_session_sleep_now(sess_, false /* advance_day_after */, true /* flush_window */);
+    if (src != MK_OK) {
+        EB_LOGW(kTag, "mk_session_sleep_now failed rc=%d: %s", (int) src, mk_last_error());
+    }
+    if (!save_snapshot_locked("sleep")) {
+        return false;
+    }
+    EB_LOGI(kTag, "memory sleep & save ok path=%s pressure=%.4f ms=%.1f", store_path_.c_str(),
+            cached_pressure_.load(std::memory_order_relaxed), ms_since(t0));
+    return src == MK_OK;
 }
 
 void MemoryEngine::record_latency_sample(std::vector<double> & ring, size_t & cursor, double ms) {
@@ -708,7 +789,7 @@ MemoryStatus MemoryEngine::status() const {
     st.load_s = load_s_;
     st.load_error = load_error_;
     st.vram_mb = vram_mb_;
-    st.pressure = cached_pressure_.load(std::memory_order_relaxed);
+    st.pressure = sess_ ? mk_session_pressure(sess_) : cached_pressure_.load(std::memory_order_relaxed);
     st.pending_queue = sess_ ? mk_session_pending_queue(sess_) : 0;
     return st;
 }
@@ -721,13 +802,14 @@ MemoryMetrics MemoryEngine::metrics() const {
     m.pause_total = pause_total_.load(std::memory_order_relaxed);
     m.ingest_total = ingest_total_.load(std::memory_order_relaxed);
     m.ingest_errors = ingest_errors_.load(std::memory_order_relaxed);
-    m.write_llm_errors = write_llm_errors_.load(std::memory_order_relaxed);
     m.save_total = save_total_.load(std::memory_order_relaxed);
     m.save_errors = save_errors_.load(std::memory_order_relaxed);
-    m.store_pressure = cached_pressure_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(mu_);
         m.pending_queue = sess_ ? mk_session_pending_queue(sess_) : 0;
+        m.store_pressure = sess_ ? mk_session_pressure(sess_) : cached_pressure_.load(std::memory_order_relaxed);
+        m.write_llm_errors = sess_ ? mk_session_write_error_count(sess_)
+                                   : write_llm_errors_.load(std::memory_order_relaxed);
     }
     {
         std::lock_guard<std::mutex> lk(stats_mu_);

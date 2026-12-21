@@ -95,14 +95,29 @@ def hop_of(req: RecordedRequest) -> int:
     )
 
 
+def local_turn_index(fake_llm: FakeLLM, req: RecordedRequest) -> int:
+    """1-based turn index within the current test (independent of MemKernel's
+    process-wide cross-session live window, which intentionally retains prior
+    turns across WebSocket reconnects)."""
+    reqs = fake_llm.chat_requests()
+    turn = 0
+    for r in reqs:
+        if hop_of(r) == 0:
+            turn += 1
+        if r is req:
+            return max(turn, 1)
+    # If called before req was appended, count hop==0 transitions seen so far.
+    return turn + (1 if hop_of(req) == 0 else 0) or 1
+
+
 def script_router(
     fake_llm: FakeLLM, table: dict[tuple[int, int], Reply], copies: int = 24
 ) -> None:
-    """Answer each chat request by its (turn, hop); unknown keys get a short text."""
+    """Answer each chat request by its (test-local turn, hop); unknown keys get a short text."""
     fallback = Reply(text="好的。")
 
     def route(req: RecordedRequest) -> Reply:
-        return table.get((turn_of(req), hop_of(req)), fallback)
+        return table.get((local_turn_index(fake_llm, req), hop_of(req)), fallback)
 
     fake_llm.script(*([route] * copies))
 
@@ -111,7 +126,7 @@ def requests_for(fake_llm: FakeLLM, turn: int, hop: int | None = None) -> list[R
     return [
         r
         for r in fake_llm.chat_requests()
-        if turn_of(r) == turn and (hop is None or hop_of(r) == hop)
+        if local_turn_index(fake_llm, r) == turn and (hop is None or hop_of(r) == hop)
     ]
 
 
@@ -648,7 +663,7 @@ async def test_tool_loop_ends_within_four_llm_requests(ws, fake_llm):
     final_text = "现在是上午十点。"
 
     def route(req: RecordedRequest) -> Reply:
-        if turn_of(req) == 1 and offers_tools(req):
+        if local_turn_index(fake_llm, req) == 1 and offers_tools(req):
             h = hop_of(req)
             return Reply(text="", tool_calls=[ToolCallSpec("get_time", {}, call_id=f"call_hop_{h}")])
         return Reply(text=final_text)

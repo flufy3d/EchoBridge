@@ -703,6 +703,7 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     s.memkernel_max_recalled_items = e.integer("MEMKERNEL_MAX_RECALLED_ITEMS", s.memkernel_max_recalled_items);
     s.memkernel_read_token_budget = e.integer("MEMKERNEL_READ_TOKEN_BUDGET", s.memkernel_read_token_budget);
     s.memkernel_save_interval_s = e.integer("MEMKERNEL_SAVE_INTERVAL_S", s.memkernel_save_interval_s);
+    s.memkernel_idle_flush_s = e.integer("MEMKERNEL_IDLE_FLUSH_S", s.memkernel_idle_flush_s);
     if (s.memkernel_capacity_kb < 32) {
         throw ConfigError("ECHOBRIDGE_MEMKERNEL_CAPACITY_KB must be >= 32");
     }
@@ -720,6 +721,9 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     }
     if (s.memkernel_save_interval_s < 0) {
         throw ConfigError("ECHOBRIDGE_MEMKERNEL_SAVE_INTERVAL_S must be >= 0");
+    }
+    if (s.memkernel_idle_flush_s < 0) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_IDLE_FLUSH_S must be >= 0");
     }
 
     // §4.1.1: a URL httplib cannot use exits now instead of failing every turn; the value is never

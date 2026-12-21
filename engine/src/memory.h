@@ -48,6 +48,13 @@ struct MemoryStatus {
     size_t pending_queue = 0;
 };
 
+struct MemoryRecentTurn {
+    int32_t day = 1;
+    std::string user;
+    std::string assistant;
+    std::string tool;
+};
+
 struct MemoryRecallOut {
     bool ok = false;
     bool cache_hit = false;
@@ -138,6 +145,11 @@ public:
     // Never throws; on any error logs mk_last_error() and returns ok=false.
     MemoryRecallOut recall(const std::string & query, bool record_hits = true);
 
+    // Zero-blind-spot live window turns (MemKernel sliding window + unflushed evicted turns,
+    // preserving U / A / T channel separation). Fast (< 0.01 ms) in-memory read.
+    std::vector<MemoryRecentTurn> recent_turns() const;
+    bool has_unflushed_recent_turns() const;
+
     // Cooperative GPU yield for TTS first chunk; pause() returns elapsed pause latency in ms.
     double pause();
     void resume();
@@ -149,9 +161,16 @@ public:
     void ingest_turn(const std::string & user_text, const std::string & assistant_text,
                      const std::string & tool_text = "");
 
-    // Drains background writes (observing/counting any deferred write LLM error) and writes
-    // a crash-safe snapshot (temp file + atomic replace). Also refreshes cached store pressure.
+    // Drains background writes and writes a crash-safe snapshot (temp file + atomic replace).
     bool drain_and_save();
+
+    // Flushes live window + pending writes into Store (without advancing day or triggering sleep)
+    // and writes a crash-safe snapshot. Used on disconnected idle (60 s) and clean shutdown.
+    bool flush_and_save(bool include_window = true);
+
+    // Runs sleep consolidation (advance_day_after=false, flush_window=true) and writes a
+    // crash-safe snapshot. Triggered by POST /memory/sleep (e.g. client 23:00 sleep mode).
+    bool sleep_and_save();
 
     // Verifies invariants of a saved .npz snapshot on CPU (zero GPU allocation).
     static bool verify_snapshot_invariants(const std::string & npz_path, std::string * error = nullptr,
@@ -164,6 +183,9 @@ public:
     // Format memory blocks for LLM prompt assembly (stable prefix + explicit reference-only notice).
     static std::string format_system_with_profile(const std::string & base_system, const std::string & profile_block);
     static std::string format_user_with_recalled(const std::string & user_text, const std::string & recalled_block);
+    // Format a live-window turn's user + tool channels using MemKernel's <tool_response> delimiter.
+    static std::string format_recent_turn_user(const std::string & user_text, const std::string & tool_text,
+                                               size_t max_tool_chars = 1800);
 
 private:
     struct RecallJob {
@@ -179,7 +201,7 @@ private:
     int32_t current_day_number();
     void load_or_init_epoch_date(const std::string & store_path);
     void save_epoch_date(const std::string & store_path, const std::string & ymd);
-    bool inspect_snapshot_pressure(const std::string & npz_path, double & out_pressure);
+    bool save_snapshot_locked(const char * reason);
     void record_latency_sample(std::vector<double> & ring, size_t & cursor, double ms);
     static double compute_percentile(std::vector<double> samples, double q);
 

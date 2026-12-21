@@ -218,7 +218,15 @@ Json string_array(const std::vector<std::string> & v) {
     return a;
 }
 
-void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
+struct MemoryMaintState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+    bool sleep_requested = false;
+    bool sleep_running = false;
+};
+
+void add_routes(httplib::Server & svr, eb::GatewayContext & gw, MemoryMaintState & maint) {
     // §4.2.  Every HTTP handler reads atomics, the published status snapshot or the leaf holder lock: no
     // engine call, no Session::mu, so they answer within the < 3 s rule during turns (test_http.py:349).
     svr.Get("/healthz", [&gw](const httplib::Request &, httplib::Response & res) {
@@ -428,6 +436,52 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
             return;
         }
         reply_json(res, gw.voices.public_json());
+    });
+
+    svr.Post("/memory/sleep", [&gw, &maint](const httplib::Request & req, httplib::Response & res) {
+        const std::string auth = req.get_header_value("Authorization");
+        const std::string token = starts_with_bearer(auth) ? eb::py_strip(auth.substr(7)) : std::string();
+        if (token.empty() || !ct_equal(token, gw.settings.token)) {
+            EB_LOGW(kTag, "rejecting unauthorized memory/sleep request from %s:%d", req.remote_addr.c_str(),
+                    req.remote_port);
+            Json j = Json::object();
+            j["error"] = "unauthorized";
+            res.set_header("WWW-Authenticate", "Bearer");
+            reply_json(res, j, 401);
+            return;
+        }
+        if (!gw.ready.load() || gw.shutting_down.load() || !gw.memory || !gw.memory->ready()) {
+            Json j = Json::object();
+            j["ok"] = false;
+            j["error"] = "memory not ready";
+            reply_json(res, j, 503);
+            return;
+        }
+        if (gw.slot.holder() != nullptr) {
+            Json j = Json::object();
+            j["ok"] = false;
+            j["error"] = "active voice session";
+            reply_json(res, j, 409);
+            return;
+        }
+        bool already = false;
+        {
+            std::lock_guard<std::mutex> lk(maint.mu);
+            if (maint.sleep_requested || maint.sleep_running) {
+                already = true;
+            } else {
+                maint.sleep_requested = true;
+            }
+        }
+        if (!already) {
+            maint.cv.notify_all();
+            EB_LOGI(kTag, "memory sleep scheduled via POST /memory/sleep from %s:%d", req.remote_addr.c_str(),
+                    req.remote_port);
+        }
+        Json j = Json::object();
+        j["ok"] = true;
+        j["status"] = already ? "already_running" : "scheduled";
+        reply_json(res, j, 202);
     });
 
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) {
@@ -1078,7 +1132,8 @@ int main(int argc, char ** argv) {
     svr.set_websocket_ping_interval(20);
     svr.set_websocket_max_missed_pongs(1);
     svr.set_websocket_max_message_length(16u * 1024u * 1024u);  // httplib closes larger messages with 1009
-    add_routes(svr, gw);
+    MemoryMaintState maint;
+    add_routes(svr, gw, maint);
 
     // §4.2 "listen first": /healthz and /readyz answer during the model load
     if (!svr.bind_to_port(s.bind, s.port)) {
@@ -1132,39 +1187,70 @@ int main(int argc, char ** argv) {
         loader_cv.notify_all();
     });
 
-    std::mutex save_mu;
-    std::condition_variable save_cv;
-    bool save_stop = false;
-    std::thread periodic_saver;
-    if (s.memkernel_save_interval_s > 0) {
-        const int interval_s = s.memkernel_save_interval_s;
-        periodic_saver = std::thread([&gw, &save_mu, &save_cv, &save_stop, interval_s] {
-            std::unique_lock<std::mutex> lk(save_mu);
-            while (!save_stop) {
-                if (save_cv.wait_for(lk, std::chrono::seconds(interval_s), [&] { return save_stop; })) {
-                    break;
-                }
-                lk.unlock();
-                try {
-                    if (gw.ready.load() && !gw.shutting_down.load() && gw.memory && gw.memory->ready()) {
-                        gw.memory->drain_and_save();
-                    }
-                } catch (const std::exception & e) {
-                    EB_LOGW(kTag, "periodic memory save threw: %s", e.what());
-                } catch (...) {
-                    EB_LOGW(kTag, "periodic memory save threw");
-                }
-                lk.lock();
+    std::thread periodic_saver([&gw, &maint, save_interval_s = s.memkernel_save_interval_s,
+                                idle_flush_s = s.memkernel_idle_flush_s] {
+        const int poll_s = (idle_flush_s > 0 && idle_flush_s < 5) ? 1 : 5;
+        Clock::time_point last_periodic_save = Clock::now();
+        Clock::time_point idle_since = Clock::now();
+        bool was_idle = false;
+        std::unique_lock<std::mutex> lk(maint.mu);
+        while (!maint.stop) {
+            maint.cv.wait_for(lk, std::chrono::seconds(poll_s), [&] { return maint.stop || maint.sleep_requested; });
+            if (maint.stop) {
+                break;
             }
-        });
-    }
+            const bool run_sleep = maint.sleep_requested;
+            if (run_sleep) {
+                maint.sleep_requested = false;
+                maint.sleep_running = true;
+            }
+            lk.unlock();
+            try {
+                if (gw.ready.load() && !gw.shutting_down.load() && gw.memory && gw.memory->ready()) {
+                    const bool active_ws = gw.slot.holder() != nullptr;
+                    if (run_sleep) {
+                        if (!active_ws) {
+                            gw.memory->sleep_and_save();
+                            last_periodic_save = Clock::now();
+                        } else {
+                            EB_LOGI(kTag, "skipping scheduled memory sleep: voice session became active");
+                        }
+                    } else if (active_ws) {
+                        was_idle = false;
+                    } else {
+                        if (!was_idle) {
+                            was_idle = true;
+                            idle_since = Clock::now();
+                        }
+                        if (idle_flush_s > 0 && seconds_since(idle_since) >= (double) idle_flush_s &&
+                            gw.memory->has_unflushed_recent_turns()) {
+                            gw.memory->flush_and_save(true);
+                            last_periodic_save = Clock::now();
+                        }
+                    }
+                    if (save_interval_s > 0 && seconds_since(last_periodic_save) >= (double) save_interval_s) {
+                        gw.memory->drain_and_save();
+                        last_periodic_save = Clock::now();
+                    }
+                }
+            } catch (const std::exception & e) {
+                EB_LOGW(kTag, "memory maintenance threw: %s", e.what());
+            } catch (...) {
+                EB_LOGW(kTag, "memory maintenance threw");
+            }
+            lk.lock();
+            if (run_sleep) {
+                maint.sleep_running = false;
+            }
+        }
+    });
 
     svr.listen_after_bind();  // returns after stop() and after every handler returned (§4.12 step 3)
     {
-        std::lock_guard<std::mutex> lk(save_mu);
-        save_stop = true;
+        std::lock_guard<std::mutex> lk(maint.mu);
+        maint.stop = true;
     }
-    save_cv.notify_all();
+    maint.cv.notify_all();
     if (periodic_saver.joinable()) {
         periodic_saver.join();
     }

@@ -386,22 +386,28 @@ private:
     };
 
     // phrase: P on hop 0 ("" otherwise, and "" when no phrase); rec: hop 0 only, else nullptr;
-    // phrase_started: true when turn_main already called begin_hop + P delta + P TTS submit on hop 0
+    // phrase_started: true when turn_main already called begin_hop + P delta + P TTS submit on hop 0;
+    // turn_hops: per-turn transient [assistant(tool_calls), tool(...)] frames for multi-hop tool calls.
     HopEnd run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool tools_allowed,
                    const std::string & phrase, PreemptRecord * rec, bool phrase_started = false,
-                   TurnMemoryCapture * mem_cap = nullptr);
-    // hop: the hop index (the `hop chat` line, A9); phrase != "": the continuation note goes on this
-    // request's copy of the last user message only (F3); mem_profile/mem_recalled: turn-scoped memory
-    // blocks injected without mutating history_ (stable prefix: system+profile -> history -> recalled+user)
+                   TurnMemoryCapture * mem_cap = nullptr, Json * turn_hops = nullptr);
+    // hop: the hop index (the `hop chat` line, A9); recent_turns: immutable snapshot from MemKernel live window;
+    // turn_hops: per-turn transient tool-call/tool-result messages; phrase != "": continuation note on hop 0;
+    // mem_profile/mem_recalled: turn-scoped memory blocks (stable prefix: system+profile -> recent_turns ->
+    // recalled+user -> turn_hops).
     std::shared_ptr<LlmStream> start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
-                                              const std::string & phrase, const std::string & mem_profile = {},
+                                              const std::string & transcript,
+                                              const std::vector<MemoryRecentTurn> & recent_turns,
+                                              const Json & turn_hops, const std::string & phrase,
+                                              const std::string & mem_profile = {},
                                               const std::string & mem_recalled = {});
     // dd: hop 0's dedup (the drain's text goes through it), or nullptr; rec: hop 0 only, else nullptr
     void tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
                      std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec,
                      const std::vector<std::string> * submitted_chunks = nullptr, TurnMemoryCapture * mem_cap = nullptr);
     ToolRound tool_round_locked(std::unique_lock<std::mutex> & lk, const std::shared_ptr<ResponseCtx> & cur,
-                                const std::vector<ToolCall> & calls, std::string * tool_log_out = nullptr);
+                                const std::vector<ToolCall> & calls, Json * tool_msgs_out = nullptr,
+                                std::string * tool_log_out = nullptr);
     std::shared_ptr<ResponseCtx> next_hop_locked(const std::shared_ptr<ResponseCtx> & cur);
     // A19: writes the `preempt` line (§9.1) and increments the /metrics counters (§5.5 order), both from
     // *rec, once.  No-op when rec is null or rec->recorded.  Called with Session::mu held at every site; it
@@ -424,10 +430,8 @@ private:
     bool engine_ok_locked() const;                      // open and still the slot holder
     bool is_current_locked(const std::shared_ptr<ResponseCtx> & ctx) const;
     void submit_locked(const std::shared_ptr<ResponseCtx> & ctx, std::vector<std::string> & chunks);
-    void append_history_locked(Json entry);
-    void write_tool_messages_locked(const std::vector<ToolCall> & calls, const char * missing_text);
+    Json build_tool_messages_locked(const std::vector<ToolCall> & calls, const char * missing_text) const;
     void close_tool_wait_locked();
-    Json llm_messages_locked() const;                   // [system] + history (§4.8.1)
     std::string asr_context() const;
     const std::vector<std::string> & hotwords() const;
     std::string fault_text(const std::string & text) const;
@@ -461,7 +465,6 @@ private:
                                            // releases it
     LlmStreams streams_;                   // its mutex = Session::streams_mu (leaf)
     uint64_t asr_segment_ = 0;             // AsrStream::begin()'s token of the open segment, for final()
-    Json history_ = Json::array();         // trimmed after every append (§4.8.10)
     std::string system_prompt_;            // built once at session.create (§4.8.1)
     std::string preempt_system_prompt_;    // optional client override from extension.preempt.system_prompt
     std::string preempt_persona_;          // compact persona snippet from session.instructions for Preempt

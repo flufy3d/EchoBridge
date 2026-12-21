@@ -288,6 +288,7 @@ struct Settings {
     int memkernel_max_recalled_items = 14;  // MEMKERNEL_MAX_RECALLED_ITEMS (<= k_cand)
     int memkernel_read_token_budget = 640;  // MEMKERNEL_READ_TOKEN_BUDGET
     int memkernel_save_interval_s = 300;    // MEMKERNEL_SAVE_INTERVAL_S (periodic crash-safe save; 0 = shutdown only)
+    int memkernel_idle_flush_s = 60;        // MEMKERNEL_IDLE_FLUSH_S (flush live window & save after N s idle with no WS; 0 = off)
 
     // Test only (Q3, §3.4): ECHOBRIDGE_FAULT_INJECT
     FaultInject fault_inject = FaultInject::None;

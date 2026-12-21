@@ -39,7 +39,6 @@ constexpr const char * kToolUnavailable = "该工具不可用，请直接回答�
 constexpr const char * kToolUnfinished = "工具调用未完成，请勿重复调用。";  // session.py:1419, 1488
 // FIX #6 (§4.8.6): at most 4 requests, the last with tool_choice "none" (Py: range(3), session.py:1341)
 constexpr int kMaxHops = 4;
-constexpr size_t kHistoryMax = 60;  // session.py:1673-1679
 
 using Clock = std::chrono::steady_clock;
 
@@ -160,11 +159,6 @@ Json role_message(const char * role, const std::string & content) {
     m["role"] = role;
     m["content"] = content;
     return m;
-}
-
-bool is_tool_message(const Json & e) {
-    const Json * role = member(e, "role");
-    return role && role->is_string() && role->get_ref<const std::string &>() == "tool";
 }
 
 // VadEvent::pcm is mono s16le; an odd trailing byte is not a sample (interfaces §11 item 3)
@@ -951,8 +945,7 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
         return;
     }
     ctx->t_completed = t_completed;
-    append_history_locked(role_message("user", text));
-    start_turn_thread_locked(ctx, text);  // the transcript: exactly the history entry above (F37)
+    start_turn_thread_locked(ctx, text);
 }
 
 void Session::on_speech(const Json & ev, bool commit) {
@@ -1108,8 +1101,6 @@ std::shared_ptr<Session::ResponseCtx> Session::cancel_active_locked(bool send_ca
     old->cancel.store(true);  // also ends a Preempt::generate of this response at its next llama call
     pacer_->abort(old->gen);
     if (tool_wait_.ctx == old) {
-        // FIX #1 (§4.8.9): answered calls keep their result, the rest get the placeholder
-        write_tool_messages_locked(tool_wait_.calls, kToolUnfinished);
         close_tool_wait_locked();
     }
     tool_cv_.notify_all();
@@ -1178,29 +1169,10 @@ void Session::submit_locked(const std::shared_ptr<ResponseCtx> & ctx, std::vecto
     }
 }
 
-void Session::append_history_locked(Json entry) {
-    // session.py:1673-1679, after every append (CHG §4.8.10: Py skips it after the final assistant append)
-    history_.push_back(std::move(entry));
-    if (history_.size() <= kHistoryMax) {
-        return;
-    }
-    Json kept = Json::array();
-    for (size_t i = history_.size() - kHistoryMax; i < history_.size(); ++i) {
-        kept.push_back(std::move(history_[i]));
-    }
-    size_t lead = 0;
-    while (lead < kept.size() && is_tool_message(kept[lead])) {
-        ++lead;
-    }
-    if (lead) {
-        kept.erase(kept.begin(), kept.begin() + (std::ptrdiff_t) lead);
-    }
-    history_ = std::move(kept);
-}
-
-void Session::write_tool_messages_locked(const std::vector<ToolCall> & calls, const char * missing_text) {
+Json Session::build_tool_messages_locked(const std::vector<ToolCall> & calls, const char * missing_text) const {
     // One tool message per call, in model order (session.py:1213-1229, 1466-1477): a declared call gets its
     // result or `missing_text`; an undeclared one gets kToolUnavailable (FIX #2)
+    Json out = Json::array();
     for (const ToolCall & c : calls) {
         std::string content;
         if (tool_names_.count(c.name)) {
@@ -1214,23 +1186,14 @@ void Session::write_tool_messages_locked(const std::vector<ToolCall> & calls, co
         m["tool_call_id"] = c.id;
         m["name"] = c.name;
         m["content"] = std::move(content);
-        append_history_locked(std::move(m));
+        out.push_back(std::move(m));
     }
+    return out;
 }
 
 void Session::close_tool_wait_locked() {
     tool_wait_ = ToolWait{};
     pending_tools_.clear();
-}
-
-Json Session::llm_messages_locked() const {
-    // session.py:1507-1511: exactly one system message, built once at session.create
-    Json m = Json::array();
-    m.push_back(role_message("system", system_prompt_));
-    for (const Json & e : history_) {
-        m.push_back(e);
-    }
-    return m;
 }
 
 std::string Session::asr_context() const {
@@ -1371,6 +1334,11 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
             }
         }
 
+        // Snapshot MemKernel's zero-blind-spot live window once for this turn (< 0.01 ms, in-memory).
+        // Feeds both Preempt's prev_assistant context and the stable-prefix LLM message list.
+        const std::vector<MemoryRecentTurn> recent_turns =
+            (gw_.memory && gw_.memory->ready()) ? gw_.memory->recent_turns() : std::vector<MemoryRecentTurn>{};
+
         std::string phrase;
         if (gw_.preempt) {
             // Hop 0's phrase, without Session::mu (F24).  The deadline counts from t_completed (F36).
@@ -1381,25 +1349,16 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
                 pctx.system_prompt = preempt_system_prompt_;
                 pctx.persona = preempt_persona_;
                 pctx.recent_phrases = recent_preempt_phrases_;
-                // Find the most recent spoken assistant reply (before the user turn just appended) for context.
-                if (history_.is_array()) {
-                    for (size_t i = history_.size(); i > 0; --i) {
-                        const Json & m = history_[i - 1];
-                        const Json * role = member(m, "role");
-                        const Json * content = member(m, "content");
-                        if (role && role->is_string() && role->get_ref<const std::string &>() == "assistant" &&
-                            content && content->is_string()) {
-                            std::string prev = py_strip(content->get<std::string>());
-                            if (!prev.empty()) {
-                                constexpr size_t kPrevMaxCp = 40;
-                                if (cp_len(prev) > kPrevMaxCp) {
-                                    prev = cp_prefix(prev, kPrevMaxCp);
-                                }
-                                pctx.prev_assistant = std::move(prev);
-                                break;
-                            }
-                        }
+            }
+            for (size_t i = recent_turns.size(); i > 0; --i) {
+                std::string prev = py_strip(recent_turns[i - 1].assistant);
+                if (!prev.empty()) {
+                    constexpr size_t kPrevMaxCp = 40;
+                    if (cp_len(prev) > kPrevMaxCp) {
+                        prev = cp_prefix(prev, kPrevMaxCp);
                     }
+                    pctx.prev_assistant = std::move(prev);
+                    break;
                 }
             }
             try {
@@ -1511,11 +1470,15 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
 
             const std::string turn_profile = (have_recall && mem_out.ok) ? mem_out.profile_block : std::string();
             const std::string turn_recalled = (have_recall && mem_out.ok) ? mem_out.recalled_block : std::string();
+            Json turn_hops = Json::array();
 
             for (int hop = 0; hop < kMaxHops; ++hop) {
                 const bool tools_allowed = hop < kMaxHops - 1;
                 const std::string & p = hop == 0 ? phrase : kNoPhrase;  // F3: the phrase and its note on hop 0 only
-                hs = HopStream{start_hop_chat(cur, hop, tools_allowed, p, turn_profile, turn_recalled), false};
+                hs = HopStream{
+                    start_hop_chat(cur, hop, tools_allowed, transcript, recent_turns, turn_hops, p, turn_profile,
+                                   turn_recalled),
+                    false};
                 if (!hs.s) {
                     if (hop == 0 && phrase_started) {
                         HopStats st;
@@ -1528,8 +1491,8 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
                     rec.t_post = Clock::now();
                     rec.have_stream = true;
                 }
-                if (run_hop(cur, hs, tools_allowed, p, hop == 0 ? &rec : nullptr, hop == 0 && phrase_started, &mem_cap) !=
-                    HopEnd::Next) {
+                if (run_hop(cur, hs, tools_allowed, p, hop == 0 ? &rec : nullptr, hop == 0 && phrase_started, &mem_cap,
+                            &turn_hops) != HopEnd::Next) {
                     break;
                 }
             }
@@ -1579,61 +1542,44 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
 }
 
 std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
-                                                   const std::string & phrase, const std::string & mem_profile,
-                                                   const std::string & mem_recalled) {
-    Json messages;
+                                                   const std::string & transcript,
+                                                   const std::vector<MemoryRecentTurn> & recent_turns,
+                                                   const Json & turn_hops, const std::string & phrase,
+                                                   const std::string & mem_profile, const std::string & mem_recalled) {
+    std::string sys_prompt;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!is_current_locked(cur)) {
             return nullptr;  // I1/I2: a cancel or supersede during generate sends no request (F31)
         }
-        messages = llm_messages_locked();  // [system] + history
+        sys_prompt = system_prompt_;
     }
-    // Stable-prefix MemKernel prompt assembly:
-    //   system (instructions verbatim + voice rules + optional profile_block)
-    //   -> recent history
-    //   -> current user message (optional recalled_block labeled as reference-only + user text + continuation note)
-    // history_ itself is never mutated.
-    if (!mem_profile.empty() && messages.is_array() && !messages.empty()) {
-        Json & sys = messages[0];
-        const Json * content = member(sys, "content");
-        if (content && content->is_string()) {
-            sys["content"] = MemoryEngine::format_system_with_profile(content->get<std::string>(), mem_profile);
+    // Stable-prefix MemKernel-native prompt assembly (no local Session::history_):
+    //   1. system (instructions verbatim + voice rules + optional profile_block)
+    //   2. MemKernel live window turns (U/A/T separated; tool output wrapped in <tool_response>)
+    //   3. current user message (optional recalled_block reference + transcript + hop-0 continuation note)
+    //   4. per-turn transient multi-hop tool messages (turn_hops, empty on hop 0)
+    Json messages = Json::array();
+    messages.push_back(role_message("system", MemoryEngine::format_system_with_profile(sys_prompt, mem_profile)));
+    for (const MemoryRecentTurn & rt : recent_turns) {
+        std::string u_txt = MemoryEngine::format_recent_turn_user(rt.user, rt.tool);
+        if (!u_txt.empty()) {
+            messages.push_back(role_message("user", std::move(u_txt)));
+        }
+        if (!rt.assistant.empty()) {
+            messages.push_back(role_message("assistant", rt.assistant));
         }
     }
-    Json * current_user = nullptr;
-    if (messages.is_array()) {
-        for (size_t i = messages.size(); i > 0; --i) {
-            Json & m = messages[i - 1];
-            const Json * role = member(m, "role");
-            const Json * content = member(m, "content");
-            if (role && role->is_string() && role->get_ref<const std::string &>() == "user" && content &&
-                content->is_string()) {
-                current_user = &m;
-                break;
-            }
-        }
-    }
-    if (!mem_recalled.empty() && current_user) {
-        (*current_user)["content"] =
-            MemoryEngine::format_user_with_recalled((*current_user)["content"].get<std::string>(), mem_recalled);
-    }
-    // F3: the continuation note goes on this request's copy of the last user message only; history_ never
-    // sees it, and a retried attempt resends the same body (llm.cpp unchanged)
+    std::string cur_user = MemoryEngine::format_user_with_recalled(transcript, mem_recalled);
     bool note = false;
     if (!phrase.empty()) {
-        Json * last = messages.is_array() && !messages.empty() ? &messages.back() : nullptr;
-        const Json * role = last ? member(*last, "role") : nullptr;
-        const Json * content = last ? member(*last, "content") : nullptr;
-        if (role && role->is_string() && role->get_ref<const std::string &>() == "user" && content &&
-            content->is_string()) {
-            std::string with_note = content->get<std::string>() + continuation_note(phrase);
-            (*last)["content"] = std::move(with_note);
-            note = true;
-        } else {
-            // F47: unreachable on hop 0 (on_vad_final appended the user text last); P is still spoken
-            EB_LOGW(kTag, "continuation note skipped response=%s: last message is not a user text",
-                    cur->response_id.c_str());
+        cur_user += continuation_note(phrase);
+        note = true;
+    }
+    messages.push_back(role_message("user", std::move(cur_user)));
+    if (turn_hops.is_array()) {
+        for (const Json & h : turn_hops) {
+            messages.push_back(h);
         }
     }
     // Serialized without Session::mu; tools_openai_ is immutable after session.create
@@ -1656,7 +1602,7 @@ std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<Respons
 
 Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool tools_allowed,
                                  const std::string & phrase, PreemptRecord * rec, bool phrase_started,
-                                 TurnMemoryCapture * mem_cap) {
+                                 TurnMemoryCapture * mem_cap, Json * turn_hops) {
     // One hop of session.py:1341-1392 through _stream_speech (:1242-1302), plus the Phase 4 phrase on hop 0
     // (phase4_interfaces.md §6.4).  With phrase == "" (hops >= 1, PREEMPT=0, no accepted phrase) the dedup
     // passes everything through, so the hop is exactly the Phase 3 hop (F2).
@@ -1911,11 +1857,17 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         }
     }
     if (!calls.empty()) {
-        // session.py:1378-1384, 1498-1505
-        append_history_locked(assistant_entry(full, calls));
-        const ToolRound r = tool_round_locked(lk, cur, calls, mem_cap ? &mem_cap->tool_text : nullptr);
+        // Single-turn transient tool-call/tool-result messages for hop+1 (discarded when turn ends).
+        Json tool_msgs = Json::array();
+        const ToolRound r = tool_round_locked(lk, cur, calls, &tool_msgs, mem_cap ? &mem_cap->tool_text : nullptr);
         if (r != ToolRound::Answered && r != ToolRound::NoneUsable) {
             return HopEnd::Stop;  // the turn's backstop records end=canceled
+        }
+        if (turn_hops) {
+            turn_hops->push_back(assistant_entry(full, calls));
+            for (Json & tm : tool_msgs) {
+                turn_hops->push_back(std::move(tm));
+            }
         }
         if (rec) {
             rec->end = PreemptEnd::ToolCalls;
@@ -1930,9 +1882,8 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         return HopEnd::Next;
     }
     // session.py:1386-1391: whitespace-only text counts as text.  D3 (§6.6 rule 6): nothing released after a
-    // spoken P still ends completed with text.done = history = P; empty needs P = "".
+    // spoken P still ends completed with text.done = P; empty needs P = "".
     if (!full.empty()) {
-        append_history_locked(assistant_entry(full, {}));
         if (rec) {
             rec->end = PreemptEnd::Completed;
             record_preempt(rec);
@@ -2020,20 +1971,11 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
     if (!tools_allowed) {
         calls.clear();
     }
-    // a failed turn does not disappear from history (session.py:1404-1411)
-    const std::string text = py_strip(full);
-    if (!text.empty() || !calls.empty()) {
-        append_history_locked(assistant_entry(text, calls));
-    }
-    if (!calls.empty()) {
-        if (is_current_locked(cur)) {
-            const ToolRound r = tool_round_locked(lk, cur, calls, mem_cap ? &mem_cap->tool_text : nullptr);  // the tool runs, no next hop (session.py:1412-1415)
-            if (r == ToolRound::Cancelled || r == ToolRound::TimedOut) {
-                // review TF-1: response.canceled was already sent; keep rec->end as Canceled for the backstop
-                return;
-            }
-        } else {
-            write_tool_messages_locked(calls, kToolUnfinished);  // session.py:1416-1422
+    if (!calls.empty() && is_current_locked(cur)) {
+        const ToolRound r = tool_round_locked(lk, cur, calls, nullptr, mem_cap ? &mem_cap->tool_text : nullptr);
+        if (r == ToolRound::Cancelled || r == ToolRound::TimedOut) {
+            // review TF-1: response.canceled was already sent; keep rec->end as Canceled for the backstop
+            return;
         }
     }
     if (rec) {
@@ -2056,9 +1998,9 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
 }
 
 Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk, const std::shared_ptr<ResponseCtx> & cur,
-                                              const std::vector<ToolCall> & calls, std::string * tool_log_out) {
-    // session.py:1184-1229 (_run_tools) and :1479-1496 (_finish_tool_calls); plan §4.8.6-9.  The assistant
-    // entry is already in history.
+                                              const std::vector<ToolCall> & calls, Json * tool_msgs_out,
+                                              std::string * tool_log_out) {
+    // session.py:1184-1229 (_run_tools) and :1479-1496 (_finish_tool_calls); plan §4.8.6-9.
     std::vector<const ToolCall *> usable;
     std::string dropped;
     for (const ToolCall & c : calls) {
@@ -2072,7 +2014,9 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
         EB_LOGI(kTag, "dropping unavailable tools: %s", dropped.c_str());
     }
     if (usable.empty()) {
-        write_tool_messages_locked(calls, kToolUnfinished);  // every call is undeclared: all unavailable
+        if (tool_msgs_out) {
+            *tool_msgs_out = build_tool_messages_locked(calls, kToolUnfinished);
+        }
         return ToolRound::NoneUsable;
     }
     tool_wait_.ctx = cur;
@@ -2090,8 +2034,6 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
     Json fc = response_event("response.function_call_arguments.done", cur->response_id, cur->gen);
     fc["items"] = std::move(items);
     if (!send_locked(std::move(fc), cur.get(), false)) {
-        // session.py:1196-1197, 1483-1491: keep the tool-call chain valid for the next request
-        write_tool_messages_locked(calls, kToolUnfinished);
         close_tool_wait_locked();
         return ToolRound::SendFailed;
     }
@@ -2106,14 +2048,12 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
     const Clock::time_point deadline = Clock::now() + seconds_to_duration(gw_.settings.tool_timeout_s);
     for (;;) {
         if (tool_wait_.ctx != cur) {
-            return ToolRound::Cancelled;  // cancel_active wrote the tool messages (§4.8.9)
+            return ToolRound::Cancelled;
         }
         if (answered()) {
             break;
         }
         if (!is_current_locked(cur)) {
-            // closed by a failed send, without a cancel of this response
-            write_tool_messages_locked(calls, kToolUnfinished);
             close_tool_wait_locked();
             return ToolRound::Cancelled;
         }
@@ -2124,10 +2064,7 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
             if (answered()) {
                 break;
             }
-            // §4.8.8 (session.py:1199-1211): cancel-like, no response.done and no next hop; answered calls
-            // keep their result (FIX bug 27)
             EB_LOGW(kTag, "tool timeout response=%s calls=%zu", cur->response_id.c_str(), usable.size());
-            write_tool_messages_locked(calls, kToolUnfinished);
             close_tool_wait_locked();
             if (is_current_locked(cur)) {
                 ++gen_;
@@ -2148,7 +2085,9 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
             *tool_log_out += "[" + c->name + "] " + *it->second;
         }
     }
-    write_tool_messages_locked(calls, kToolUnfinished);
+    if (tool_msgs_out) {
+        *tool_msgs_out = build_tool_messages_locked(calls, kToolUnfinished);
+    }
     close_tool_wait_locked();
     return ToolRound::Answered;
 }
