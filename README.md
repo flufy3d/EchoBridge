@@ -14,17 +14,19 @@ exposing a Doubao-compatible Realtime WebSocket API on both **native Windows** a
 Client ── WSS ──▶ Tailscale Serve (optional, tailnet-only HTTPS/WSS)
                      │ http://127.0.0.1:18787
                      ▼
-        echobridge-server(.exe)   [single C++/CUDA process, ~3.55 GB total GPU]
+        echobridge-server(.exe)   [single C++/CUDA process, ~5.30 GB total GPU]
           ├── Silero VAD v6.2.3   (CPU float64, 0 MiB VRAM)
-          ├── Qwen3-ASR-0.6B      (Q8_0+Q8_0, CUDA prio -5 final / 0 spec, 1,210 MiB)
-          ├── Qwen3-0.6B Preempt  (Q4_K_M, CUDA prio -4, 470 MiB, optional)
+          ├── Qwen3-ASR-0.6B      (Q8_0+Q8_0, CUDA prio -5 final / 0 spec, 1,202 MiB)
+          ├── Qwen3-0.6B Preempt  (Q4_K_M, CUDA prio -4, 468 MiB, optional)
           ├── Qwen3-TTS-0.6B      (Q8_0+Q8_0, fused frame kernel + 12-frame Code2Wav,
           │                        CUDA prio -3 first / -2 continue, 1,252 MiB)
+          ├── MemKernel v1.0.0    (Qwen3-Embedding + Qwen3-Reranker Q8_0, k=32,
+          │                        CUDA prio LOW + pause/resume, 1,702 MiB)
           └── Cloud LLM Client    (OpenAI-compatible SSE + tool calls via OpenSSL 3)
 ```
 
 Python is used only for the protocol black-box test suite (`tests/blackbox/`),
-end-to-end benchmarks (`scripts/bench_gateway.py`, `scripts/soak_1h.py`),
+end-to-end benchmarks (`scripts/bench_gateway.py`, `scripts/soak_1h.py`, `scripts/test_cross_session_memory.py`),
 voice authoring (`scripts/design_voice.py`, `scripts/build_voice_registry.py`),
 and GGUF conversion utilities.
 
@@ -32,21 +34,23 @@ and GGUF conversion utilities.
 
 | Metric | Result |
 |---|---:|
-| Process count | **1** (`echobridge-server.exe`) |
-| Whole-card VRAM (`nvidia-smi.exe`) | **3,550–3,567 MiB** (≤ 4,096 MiB) |
-| Startup to `/readyz` | **6.8 s** (warm) / **~25 s** (cold HDD) |
-| ASR final → first audio p50 | **45.7 ms** (audible **93.4 ms**) |
-| Voice barge-in cancel latency p50 | **0.7 ms** (max 1.0 ms, 0 stale frames) |
+| Process count | **1** (`echobridge-server.exe` + `memkernel.dll`, single `llama.cpp`) |
+| Whole-card VRAM (`nvidia-smi.exe`) | **5,282–5,327 MiB** (≥ 2.6 GiB free headroom on 8 GiB GPU) |
+| Startup to `/readyz` | **8.5–11.9 s** (warm) |
+| ASR final → first audio p50 (with MemKernel) | **47.0 ms** (audible **93.2 ms**, `+1.3 ms` vs pre-MemKernel) |
+| Voice barge-in cancel latency p50 | **0.4 ms** (max 0.7 ms, 0 stale frames) |
+| MemKernel recall cache hit / p50 (30-turn E2E) | **100.0% (35/35)** / **0.07 ms** |
+| Cross-session voice memory accuracy (across restart) | **8/8 (100.0%)** (`mk_store_verify_invariants` PASS) |
 | TTS first chunk / RTF p50 | **73.2–77.5 ms / 0.172–0.185** |
 | FLEURS-100 Mandarin CER | **2.11%** (Q8_0+Q8_0) |
-| 1-hour continuous soak (402 turns, 20 reconnects) | **0 errors, −8 MiB VRAM / +9.5 MB RSS drift** |
+| 2-hour continuous soak (815 turns, 40 reconnects) | **0 errors, +27 MiB VRAM / +32.6 MB RSS drift, invariants PASS** |
 
 ## Quick Start
 
 ### Option A: Native Windows (Recommended, No WSL)
 
 ```powershell
-# 1. Build llama.cpp CUDA fork + EchoBridge engine + stage runtime DLLs
+# 1. Build llama.cpp CUDA fork + MemKernel v1.0.0 + EchoBridge engine + stage runtime DLLs
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 
 # 2. Run interactively with your env file
@@ -62,9 +66,14 @@ See [`deploy/windows/README.md`](deploy/windows/README.md) and [`docs/DEPLOY.md`
 ### Option B: Linux / WSL2 (Single-Process systemd)
 
 ```bash
-# 1. Build llama.cpp fork + C++ engine on native Linux filesystem
-cmake -S engine -B ~/build/echobridge -G Ninja -DCMAKE_BUILD_TYPE=Release \
+# 1. Build llama.cpp fork + MemKernel v1.0.0 + C++ engine on native Linux filesystem
+cmake -S ~/src/MemKernel/cpp -B ~/build/memkernel -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLAMA_CPP_DIR=~/src/llama.cpp -DLLAMA_CPP_BUILD_DIR=~/src/llama.cpp/build
+cmake --build ~/build/memkernel --target memkernel test_capi -j$(nproc)
+
+cmake -S engine -B ~/build/echobridge -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_CPP_DIR=~/src/llama.cpp -DLLAMA_CPP_BUILD_DIR=~/src/llama.cpp/build \
+  -DMEMKERNEL_DIR=~/src/MemKernel -DMEMKERNEL_BUILD_DIR=~/build/memkernel
 cmake --build ~/build/echobridge -j$(nproc)
 
 # 2. Install single-process systemd service + watchdog
@@ -92,14 +101,18 @@ ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbo
 # 30-turn live LLM benchmark + 5 voice cancels
 python scripts/bench_gateway.py --turns 30 --voice-cancels 5 --out var/bench/e2e_30.json
 
-# 1-hour continuous FakeLLM soak (VRAM + RSS + latency drift)
+# Cross-session long-term voice memory test (tell facts -> restart -> recall)
+python scripts/test_cross_session_memory.py
+
+# Continuous FakeLLM soak (VRAM + RSS + latency drift + MemKernel invariants)
 python scripts/soak_1h.py --cmd E:\Projects\EchoBridge\build\win\echobridge-server.exe \
-  --env-file E:\EchoBridge\config\echobridge.env --duration-s 3600
+  --env-file E:\EchoBridge\config\echobridge.env --duration-s 7200
 ```
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Engine architecture, module map, VRAM budget, 5-tier CUDA priorities, `llama.cpp` fork, and build guide.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Engine architecture, module map, VRAM budget, CUDA stream priorities, `llama.cpp` fork, and build guide.
+- [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md) — MemKernel v1.0.0 long-term memory integration design, Phase 0–3 benchmarks, and findings.
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Realtime WebSocket & HTTP API contract, turn lifecycle, and protocol invariants.
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) — Native Windows and Linux deployment, Tailscale Serve, and troubleshooting.
 - [`docs/VOICES.md`](docs/VOICES.md) — Multi-voice registry, `.voice.json` code cache, and adding new voices.
@@ -107,4 +120,4 @@ python scripts/soak_1h.py --cmd E:\Projects\EchoBridge\build\win\echobridge-serv
 
 ## 中文简介
 
-EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B 与本地抢跑模型 Qwen3-0.6B，整卡显存约 **3.55 GB**，ASR 结束到首音 **p50 45.7 ms**，打断延迟 **0.7 ms**，通过 1 小时 402 轮连续零故障压测。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B、本地抢跑模型 Qwen3-0.6B 以及 **MemKernel v1.0.0 长期记忆**（Qwen3-Embedding + Qwen3-Reranker Q8_0，全进程共享单份 `llama.cpp`），整卡显存约 **5.30 GB**（余量 ≥ 2.6 GiB），ASR 结束到首音 **p50 47.0 ms**，打断延迟 **0.4 ms**，跨会话记忆实测 **8/8（100%）**，通过 2 小时 815 轮连续零故障压测与 262 项协议黑盒回归。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md)。

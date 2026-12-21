@@ -8,14 +8,18 @@
   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -SkipFork
 #>
 param(
-    [string]$LlamaDir      = "",
-    [string]$LlamaBuildDir = "",
-    [string]$BuildDir      = "",
-    [string]$CudaRoot      = "",
-    [string]$OpenSslRoot   = "E:\Users\JamesChen\anaconda3\envs\game_ai\Library",
-    [string]$CudaArch      = "86",
+    [string]$LlamaDir          = "",
+    [string]$LlamaBuildDir     = "",
+    [string]$MemKernelDir      = "",
+    [string]$MemKernelBuildDir = "",
+    [string]$PythonExe         = "",
+    [string]$BuildDir          = "",
+    [string]$CudaRoot          = "",
+    [string]$OpenSslRoot       = "E:\Users\JamesChen\anaconda3\envs\game_ai\Library",
+    [string]$CudaArch          = "86",
     [switch]$SkipFork,
-    [int]$Jobs             = 0
+    [switch]$SkipMemKernel,
+    [int]$Jobs                 = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,10 +27,13 @@ $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $EngineDir = Join-Path $RepoRoot "engine"
 
 # Build outputs and local toolchains live under the repo's gitignored build/ directory.
-if (-not $LlamaDir)      { $LlamaDir      = Join-Path (Split-Path -Parent $RepoRoot) "llama.cpp" }
-if (-not $LlamaBuildDir) { $LlamaBuildDir = Join-Path $LlamaDir "build-win-cuda" }
-if (-not $BuildDir)      { $BuildDir      = Join-Path $RepoRoot "build\win" }
-if (-not $CudaRoot)      { $CudaRoot      = Join-Path $RepoRoot "build\tools\eb-cuda-sdk" }
+if (-not $LlamaDir)          { $LlamaDir          = Join-Path (Split-Path -Parent $RepoRoot) "llama.cpp" }
+if (-not $LlamaBuildDir)     { $LlamaBuildDir     = Join-Path $LlamaDir "build-win-cuda" }
+if (-not $MemKernelDir)      { $MemKernelDir      = Join-Path (Split-Path -Parent $RepoRoot) "MemKernel" }
+if (-not $MemKernelBuildDir) { $MemKernelBuildDir = Join-Path $RepoRoot "build\memkernel-win" }
+if (-not $PythonExe)         { $PythonExe         = Join-Path $RepoRoot "build\tools\eb-py\Scripts\python.exe" }
+if (-not $BuildDir)          { $BuildDir          = Join-Path $RepoRoot "build\win" }
+if (-not $CudaRoot)          { $CudaRoot          = Join-Path $RepoRoot "build\tools\eb-cuda-sdk" }
 
 # Locate VS 2022 Build Environment (vcvars64.bat)
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -64,6 +71,7 @@ Write-Host "Ninja:       $ninja"
 Write-Host "CUDA root:   $CudaRoot (arch=$CudaArch)"
 Write-Host "OpenSSL:     $OpenSslRoot"
 Write-Host "LlamaDir:    $LlamaDir -> $LlamaBuildDir"
+Write-Host "MemKernel:   $MemKernelDir -> $MemKernelBuildDir"
 Write-Host "BuildDir:    $BuildDir (jobs=$Jobs)"
 
 $nvcc = (Join-Path $CudaRoot "bin\nvcc.exe") -replace '\\', '/'
@@ -71,6 +79,9 @@ $cudaRootFwd = $CudaRoot -replace '\\', '/'
 $openSslFwd  = $OpenSslRoot -replace '\\', '/'
 $llamaDirFwd = $LlamaDir -replace '\\', '/'
 $llamaBldFwd = $LlamaBuildDir -replace '\\', '/'
+$mkDirFwd    = $MemKernelDir -replace '\\', '/'
+$mkBldFwd    = $MemKernelBuildDir -replace '\\', '/'
+$pyExeFwd    = $PythonExe -replace '\\', '/'
 $engineFwd   = $EngineDir -replace '\\', '/'
 $buildFwd    = $BuildDir -replace '\\', '/'
 
@@ -91,11 +102,20 @@ if (-not $SkipFork) {
     )
 }
 
+if (-not $SkipMemKernel) {
+    $cmdLines += @(
+        "if not exist `"$MemKernelBuildDir\build.ninja`" ("
+        "  `"$cmake`" -S `"$mkDirFwd/cpp`" -B `"$mkBldFwd`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$($ninja -replace '\\','/')`" -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=`"$pyExeFwd`" -DLLAMA_CPP_DIR=`"$llamaDirFwd`" -DLLAMA_CPP_BUILD_DIR=`"$llamaBldFwd`""
+        "  if errorlevel 1 exit /b 1"
+        ")"
+        "`"$cmake`" --build `"$mkBldFwd`" --target memkernel test_capi -j $Jobs"
+        "if errorlevel 1 exit /b 1"
+    )
+}
+
 $cmdLines += @(
-    "if not exist `"$BuildDir\build.ninja`" ("
-    "  `"$cmake`" -S `"$engineFwd`" -B `"$buildFwd`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$($ninja -replace '\\','/')`" -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_DIR=`"$llamaDirFwd`" -DLLAMA_CPP_BUILD_DIR=`"$llamaBldFwd`" -DOPENSSL_ROOT_DIR=`"$openSslFwd`""
-    "  if errorlevel 1 exit /b 1"
-    ")"
+    "`"$cmake`" -S `"$engineFwd`" -B `"$buildFwd`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$($ninja -replace '\\','/')`" -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP_DIR=`"$llamaDirFwd`" -DLLAMA_CPP_BUILD_DIR=`"$llamaBldFwd`" -DMEMKERNEL_DIR=`"$mkDirFwd`" -DMEMKERNEL_BUILD_DIR=`"$mkBldFwd`" -DOPENSSL_ROOT_DIR=`"$openSslFwd`""
+    "if errorlevel 1 exit /b 1"
     "`"$cmake`" --build `"$buildFwd`" -j $Jobs"
     "if errorlevel 1 exit /b 1"
 )
@@ -115,6 +135,7 @@ try {
 Write-Host "Staging runtime DLLs into $BuildDir ..."
 $dllPatterns = @(
     (Join-Path $LlamaBuildDir "bin\*.dll"),
+    (Join-Path $MemKernelBuildDir "memkernel.dll"),
     (Join-Path $CudaRoot "bin\cudart64_*.dll"),
     (Join-Path $CudaRoot "bin\cublas64_*.dll"),
     (Join-Path $CudaRoot "bin\cublasLt64_*.dll"),

@@ -16,9 +16,9 @@ ExecStart=@BIN@
 Restart=always
 RestartSec=2
 TimeoutStartSec=120
-TimeoutStopSec=25
+TimeoutStopSec=45
 KillSignal=SIGINT
-MemoryMax=4G
+MemoryMax=6G
 NoNewPrivileges=true
 PrivateTmp=true
 

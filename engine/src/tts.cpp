@@ -188,6 +188,10 @@ int32_t Tts::get_stream_priority() const {
     return impl->lctx ? llama_get_stream_priority(impl->lctx) : 0;
 }
 
+int32_t Tts::get_mtmd_stream_priority() const {
+    return impl->mctx ? mtmd_get_stream_priority(impl->mctx) : 0;
+}
+
 bool Tts::encode_voice(const std::string & id, const std::string & clip_path, const std::string & ref_text,
                        TtsVoice & out) {
     mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_file(impl->mctx, clip_path.c_str(), false,

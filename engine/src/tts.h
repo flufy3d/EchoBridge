@@ -77,6 +77,7 @@ public:
     // first chunk (prefill + initial ramp frames + first Code2Wav flush) and subsequent frames.
     void    set_stream_priorities(int32_t first_chunk_prio, int32_t continue_prio);
     int32_t get_stream_priority() const;
+    int32_t get_mtmd_stream_priority() const;
     // voice registration: speaker embedding + codec codes of a reference clip (wav/flac/mp3)
     bool encode_voice(const std::string & id, const std::string & clip_path, const std::string & ref_text,
                       TtsVoice & out);

@@ -263,6 +263,26 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
             // the JSON shape is then Phase 3's
             workers["preempt"] = worker_json(st->preempt);
         }
+        {
+            Json mk = worker_json(st->memkernel);
+            mk["version"] = st->memkernel_version.empty() ? std::string(MK_VERSION_STRING) : st->memkernel_version;
+            if (gw.memory) {
+                const eb::MemoryStatus ms = gw.memory->status();
+                mk["models_ready"] = ms.models_ready;
+                mk["store_state"] = ms.store_state;
+                mk["pressure"] = round2(ms.pressure);
+                mk["pending_queue"] = (uint64_t) ms.pending_queue;
+                if (!ms.load_error.empty()) {
+                    mk["load_error"] = ms.load_error;
+                }
+            } else {
+                mk["models_ready"] = st->memkernel_models_ready;
+                mk["store_state"] = st->memkernel_store_state;
+                mk["pressure"] = 0.0;
+                mk["pending_queue"] = 0;
+            }
+            workers["memkernel"] = std::move(mk);
+        }
         Json j = Json::object();
         j["ok"] = ok;
         j["service"] = kService;
@@ -273,6 +293,7 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
             Json g = Json::object();
             g["device"] = st->gpu.device;
             g["total_mb"] = st->gpu.total_mb;
+            g["used_mb"] = std::max(0, st->gpu.total_mb - st->gpu.free_mb);
             g["free_mb"] = st->gpu.free_mb;
             j["gpu"] = std::move(g);
         } else {
@@ -345,6 +366,51 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw) {
         body += "# HELP echobridge_llm_streams_total Cloud chat streams started.\n"
                 "# TYPE echobridge_llm_streams_total counter\n";
         appendf(body, "echobridge_llm_streams_total %llu\n", streams);
+        {
+            const eb::MemoryMetrics mm = gw.memory ? gw.memory->metrics() : eb::MemoryMetrics{};
+            const double hit_ratio = mm.recall_total > 0 ? (double) mm.recall_cache_hits / (double) mm.recall_total : 0.0;
+            appendf(body,
+                    "# HELP echobridge_memkernel_recall_total MemKernel recall calls.\n"
+                    "# TYPE echobridge_memkernel_recall_total counter\n"
+                    "echobridge_memkernel_recall_total %llu\n"
+                    "# HELP echobridge_memkernel_recall_cache_hits_total MemKernel recall prefetch cache hits.\n"
+                    "# TYPE echobridge_memkernel_recall_cache_hits_total counter\n"
+                    "echobridge_memkernel_recall_cache_hits_total %llu\n"
+                    "# HELP echobridge_memkernel_recall_cache_hit_ratio MemKernel recall prefetch cache hit ratio.\n"
+                    "# TYPE echobridge_memkernel_recall_cache_hit_ratio gauge\n"
+                    "echobridge_memkernel_recall_cache_hit_ratio %.4f\n"
+                    "# HELP echobridge_memkernel_recall_errors_total MemKernel recall errors.\n"
+                    "# TYPE echobridge_memkernel_recall_errors_total counter\n"
+                    "echobridge_memkernel_recall_errors_total %llu\n"
+                    "# HELP echobridge_memkernel_recall_latency_ms MemKernel recall latency quantiles (ms).\n"
+                    "# TYPE echobridge_memkernel_recall_latency_ms gauge\n"
+                    "echobridge_memkernel_recall_latency_ms{quantile=\"0.5\"} %.2f\n"
+                    "echobridge_memkernel_recall_latency_ms{quantile=\"0.95\"} %.2f\n"
+                    "# HELP echobridge_memkernel_pause_total MemKernel cooperative GPU pause calls.\n"
+                    "# TYPE echobridge_memkernel_pause_total counter\n"
+                    "echobridge_memkernel_pause_total %llu\n"
+                    "# HELP echobridge_memkernel_pause_ms_total Cumulative MemKernel pause latency (ms).\n"
+                    "# TYPE echobridge_memkernel_pause_ms_total counter\n"
+                    "echobridge_memkernel_pause_ms_total %.2f\n"
+                    "# HELP echobridge_memkernel_pause_latency_ms MemKernel pause latency quantiles (ms).\n"
+                    "# TYPE echobridge_memkernel_pause_latency_ms gauge\n"
+                    "echobridge_memkernel_pause_latency_ms{quantile=\"0.5\"} %.2f\n"
+                    "echobridge_memkernel_pause_latency_ms{quantile=\"0.95\"} %.2f\n"
+                    "# HELP echobridge_memkernel_pending_queue MemKernel background write queue depth.\n"
+                    "# TYPE echobridge_memkernel_pending_queue gauge\n"
+                    "echobridge_memkernel_pending_queue %llu\n"
+                    "# HELP echobridge_memkernel_store_pressure MemKernel store capacity pressure (0..1).\n"
+                    "# TYPE echobridge_memkernel_store_pressure gauge\n"
+                    "echobridge_memkernel_store_pressure %.4f\n"
+                    "# HELP echobridge_memkernel_write_llm_errors_total MemKernel background write-path LLM errors.\n"
+                    "# TYPE echobridge_memkernel_write_llm_errors_total counter\n"
+                    "echobridge_memkernel_write_llm_errors_total %llu\n",
+                    (unsigned long long) mm.recall_total, (unsigned long long) mm.recall_cache_hits, hit_ratio,
+                    (unsigned long long) mm.recall_errors, mm.recall_p50_ms, mm.recall_p95_ms,
+                    (unsigned long long) mm.pause_total, mm.pause_ms_sum, mm.pause_p50_ms, mm.pause_p95_ms,
+                    (unsigned long long) mm.pending_queue, mm.store_pressure,
+                    (unsigned long long) mm.write_llm_errors);
+        }
         res.status = 200;
         res.set_content(body, "text/plain; charset=utf-8");
     });
@@ -701,6 +767,11 @@ void loader_main(eb::GatewayContext & gw) {
         st.asr.load_s = seconds_since(t0);
         st.asr.vram_mb = gpu ? mib_used(f0, device_free(gpu)) : 0;
         if (ok) {
+            if (prios.supported) {
+                // Explicitly bind ASR's per-backend CUDA stream priority at load time so it is
+                // immune to process-wide ggml_backend_cuda_set_stream_priority(MK_GPU_PRIO_LOW).
+                asr->set_stream_priority(prios.asr_final);
+            }
             gw.asr = std::move(asr);
             // Phase 4 (D1): no early callback (the speculative cloud start is gone); AsrStream's own early
             // pass stays, and a default-constructed EarlyFn is never called.
@@ -712,6 +783,26 @@ void loader_main(eb::GatewayContext & gw) {
                 sp.prio_speculative = prios.asr_speculative;
             }
             gw.asr_stream = std::make_unique<eb::AsrStream>(*gw.asr, sp);
+            // Phase 1 MemKernel read path: trigger non-blocking speculative prefetch on every
+            // ASR partial and early result while the user is speaking.
+            gw.asr_stream->set_partial_callback([&gw](const std::string & text, const std::vector<int32_t> &) {
+                if (!gw.memory || !gw.memory->ready() || gw.settings.fault_inject == eb::FaultInject::AsrEmpty) {
+                    return;
+                }
+                const std::string clean = eb::py_strip(text);
+                if (!clean.empty() && eb::has_speakable(clean)) {
+                    gw.memory->prefetch(clean);
+                }
+            });
+            gw.asr_stream->set_early_callback([&gw](uint64_t, const eb::AsrResult & res) {
+                if (!gw.memory || !gw.memory->ready() || gw.settings.fault_inject == eb::FaultInject::AsrEmpty) {
+                    return;
+                }
+                const std::string clean = eb::py_strip(res.text);
+                if (!clean.empty() && eb::has_speakable(clean)) {
+                    gw.memory->prefetch(clean);
+                }
+            });
             st.asr.state = eb::LoadState::Loaded;
         } else {
             st.asr.state = eb::LoadState::Failed;
@@ -783,6 +874,36 @@ void loader_main(eb::GatewayContext & gw) {
         gw.publish_status(st);
     }
 
+    // MemKernel v1.0.0: loaded AFTER ASR, TTS, and Preempt have each bound their per-backend CUDA
+    // stream priorities, so mk_session_set_gpu_priority(MK_GPU_PRIO_LOW) affects only MemKernel.
+    // Fault-isolated: any failure is recorded in /readyz while voice dialog degrades to no-memory.
+    if (stopping()) {
+        return;
+    }
+    {
+        auto mem = std::make_unique<eb::MemoryEngine>();
+        const size_t f0 = device_free(gpu);
+        const auto t0 = Clock::now();
+        std::string mk_err;
+        const bool ok = mem->load(s, &mk_err);
+        st.memkernel.load_s = seconds_since(t0);
+        st.memkernel.vram_mb = gpu ? mib_used(f0, device_free(gpu)) : 0;
+        const eb::MemoryStatus ms = mem->status();
+        st.memkernel_version = ms.version;
+        st.memkernel_models_ready = ms.models_ready;
+        st.memkernel_store_state = ms.store_state;
+        if (ok) {
+            st.memkernel.state = eb::LoadState::Loaded;
+            st.memkernel.load_error = ms.load_error;
+        } else {
+            st.memkernel.state = eb::LoadState::Failed;
+            st.memkernel.load_error = mk_err;
+            EB_LOGW(kTag, "memkernel unavailable (voice dialog will run without memory): %s", mk_err.c_str());
+        }
+        gw.memory = std::move(mem);
+        gw.publish_status(st);
+    }
+
     if (stopping()) {
         return;
     }
@@ -808,8 +929,9 @@ void loader_main(eb::GatewayContext & gw) {
     } else {
         snprintf(preempt_part, sizeof preempt_part, "preempt off");
     }
-    EB_LOGI(kTag, "ready in %.1f s (asr %.1f s %d MiB, tts %.1f s %d MiB, vad %.2f s, %s)", seconds_since(t_start),
-            st.asr.load_s, st.asr.vram_mb, st.tts.load_s, st.tts.vram_mb, st.vad.load_s, preempt_part);
+    EB_LOGI(kTag, "ready in %.1f s (asr %.1f s %d MiB, tts %.1f s %d MiB, vad %.2f s, %s, memkernel %s %.1f s %d MiB)",
+            seconds_since(t_start), st.asr.load_s, st.asr.vram_mb, st.tts.load_s, st.tts.vram_mb, st.vad.load_s,
+            preempt_part, eb::load_state_name(st.memkernel.state), st.memkernel.load_s, st.memkernel.vram_mb);
 }
 
 // Optional systemd-style KEY=VALUE env file loader (--env-file PATH or ECHOBRIDGE_ENV_FILE).
@@ -934,6 +1056,9 @@ int main(int argc, char ** argv) {
         if (s.preempt) {
             st.preempt.model = s.preempt_gguf;
         }
+        st.memkernel.model = s.memkernel_embed_gguf;
+        st.memkernel.mmproj = s.memkernel_rerank_gguf;
+        st.memkernel_version = MK_VERSION_STRING;
         gw.publish_status(std::move(st));
     }
 
@@ -1007,7 +1132,42 @@ int main(int argc, char ** argv) {
         loader_cv.notify_all();
     });
 
+    std::mutex save_mu;
+    std::condition_variable save_cv;
+    bool save_stop = false;
+    std::thread periodic_saver;
+    if (s.memkernel_save_interval_s > 0) {
+        const int interval_s = s.memkernel_save_interval_s;
+        periodic_saver = std::thread([&gw, &save_mu, &save_cv, &save_stop, interval_s] {
+            std::unique_lock<std::mutex> lk(save_mu);
+            while (!save_stop) {
+                if (save_cv.wait_for(lk, std::chrono::seconds(interval_s), [&] { return save_stop; })) {
+                    break;
+                }
+                lk.unlock();
+                try {
+                    if (gw.ready.load() && !gw.shutting_down.load() && gw.memory && gw.memory->ready()) {
+                        gw.memory->drain_and_save();
+                    }
+                } catch (const std::exception & e) {
+                    EB_LOGW(kTag, "periodic memory save threw: %s", e.what());
+                } catch (...) {
+                    EB_LOGW(kTag, "periodic memory save threw");
+                }
+                lk.lock();
+            }
+        });
+    }
+
     svr.listen_after_bind();  // returns after stop() and after every handler returned (§4.12 step 3)
+    {
+        std::lock_guard<std::mutex> lk(save_mu);
+        save_stop = true;
+    }
+    save_cv.notify_all();
+    if (periodic_saver.joinable()) {
+        periodic_saver.join();
+    }
     listen_done.store(true);
     if (!signalled.load()) {
 #ifdef _WIN32
@@ -1050,6 +1210,10 @@ int main(int argc, char ** argv) {
     // preempt last, after every handler returned (no turn thread can be inside generate()).
     if (gw.tts) {
         gw.tts->stop();
+    }
+    if (gw.memory) {
+        gw.memory->shutdown();
+        gw.memory.reset();
     }
     gw.asr_stream.reset();
     gw.asr.reset();

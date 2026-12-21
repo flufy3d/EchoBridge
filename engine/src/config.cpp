@@ -692,6 +692,36 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     s.vad_gguf = expand_user(e.stripped("VAD_GGUF", s.vad_gguf));
     s.preempt_gguf = expand_user(e.stripped("PREEMPT_GGUF", s.preempt_gguf));
 
+    // MemKernel v1.0.0 config (defaults match configs/voice_k32.json; enforce parameter invariants)
+    s.memkernel_embed_gguf = expand_user(e.stripped("MEMKERNEL_EMBED_GGUF", s.memkernel_embed_gguf));
+    s.memkernel_rerank_gguf = expand_user(e.stripped("MEMKERNEL_RERANK_GGUF", s.memkernel_rerank_gguf));
+    s.memkernel_store_path = expand_user(e.stripped("MEMKERNEL_STORE_PATH", s.memkernel_store_path));
+    s.memkernel_audit_path = expand_user(e.stripped("MEMKERNEL_AUDIT_PATH", s.memkernel_audit_path));
+    s.memkernel_capacity_kb = e.integer("MEMKERNEL_CAPACITY_KB", s.memkernel_capacity_kb);
+    s.memkernel_k_cand = e.integer("MEMKERNEL_K_CAND", s.memkernel_k_cand);
+    s.memkernel_k_one_hop_reserve = e.integer("MEMKERNEL_K_ONE_HOP_RESERVE", s.memkernel_k_one_hop_reserve);
+    s.memkernel_max_recalled_items = e.integer("MEMKERNEL_MAX_RECALLED_ITEMS", s.memkernel_max_recalled_items);
+    s.memkernel_read_token_budget = e.integer("MEMKERNEL_READ_TOKEN_BUDGET", s.memkernel_read_token_budget);
+    s.memkernel_save_interval_s = e.integer("MEMKERNEL_SAVE_INTERVAL_S", s.memkernel_save_interval_s);
+    if (s.memkernel_capacity_kb < 32) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_CAPACITY_KB must be >= 32");
+    }
+    if (s.memkernel_k_cand < 1) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_K_CAND must be >= 1");
+    }
+    if (s.memkernel_k_one_hop_reserve < 0 || s.memkernel_k_one_hop_reserve >= s.memkernel_k_cand) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_K_ONE_HOP_RESERVE must satisfy 0 <= reserve < k_cand");
+    }
+    if (s.memkernel_max_recalled_items < 1 || s.memkernel_max_recalled_items > s.memkernel_k_cand) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_MAX_RECALLED_ITEMS must satisfy 1 <= max_recalled_items <= k_cand");
+    }
+    if (s.memkernel_read_token_budget < 64) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_READ_TOKEN_BUDGET must be >= 64");
+    }
+    if (s.memkernel_save_interval_s < 0) {
+        throw ConfigError("ECHOBRIDGE_MEMKERNEL_SAVE_INTERVAL_S must be >= 0");
+    }
+
     // §4.1.1: a URL httplib cannot use exits now instead of failing every turn; the value is never
     // printed (a query string may carry a key)
     std::string why;

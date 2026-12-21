@@ -43,6 +43,7 @@
 #include "asr_stream.h"
 #include "config.h"
 #include "llm.h"
+#include "memory.h"
 #include "preempt.h"
 #include "speech.h"
 #include "text.h"
@@ -105,8 +106,11 @@ struct GpuStatus {
 // Everything /readyz serves.  The loader builds a new value and publishes it (GatewayContext::
 // publish_status); HTTP handlers read a snapshot.  No lock, no CUDA call per request.
 struct ReadyStatus {
-    WorkerStatus asr, tts, vad, preempt;
+    WorkerStatus asr, tts, vad, preempt, memkernel;
     bool preempt_enabled = false;            // Settings::preempt: false = no workers.preempt, not in all_loaded
+    std::string memkernel_version;
+    bool memkernel_models_ready = false;
+    std::string memkernel_store_state = "loading";
     std::vector<std::string> voices;         // workers.tts.voices: usable ids, default first
     std::vector<std::string> voices_failed;  // workers.tts.voices_failed (§4.11.3)
     GpuStatus gpu;
@@ -191,6 +195,7 @@ struct GatewayContext {
     std::unique_ptr<AsrStream> asr_stream;      // loader (no early callback any more)
     std::unique_ptr<TtsWorker> tts;             // loader; started after the pins
     std::unique_ptr<Preempt> preempt;           // loader; null when PREEMPT=0; turn threads call generate()
+    std::unique_ptr<MemoryEngine> memory;       // loader; MemKernel v1.0.0 session (fault-isolated)
     std::atomic<bool> ready{false};
     std::atomic<bool> shutting_down{false};
     const std::chrono::steady_clock::time_point started_at;
@@ -320,6 +325,12 @@ private:
         int miss_lcp = -1;
         bool miss_contains = false;
         PreemptEnd end = PreemptEnd::Canceled; // until a terminal site sets it
+        // MemKernel Phase 1 read-path metrics for this turn (lengths/timings only; never memory text)
+        double mk_recall_ms = -1.0;
+        double mk_pause_ms = 0.0;
+        bool mk_cache_hit = false;
+        bool mk_paused = false;
+        size_t mk_hits = 0;
     };
 
     // The tool wait of one hop (§4.8.7-9): the calls in model order, so whoever ends the wait (the turn
@@ -367,18 +378,30 @@ private:
     // request with the continuation note -> run_hop with the phrase (phase4_interfaces.md §6.2).
     void turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript);
     void greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text);
-    // phrase: P on hop 0 ("" otherwise, and "" when no phrase); rec: hop 0 only, else nullptr
+    // Per-turn capture for MemKernel write path (Phase 2): actual spoken assistant text (P + continuation,
+    // or played prefix on barge-in) and tool results across hops, passed to mk_session_ingest_turn once.
+    struct TurnMemoryCapture {
+        std::string spoken_assistant;
+        std::string tool_text;
+    };
+
+    // phrase: P on hop 0 ("" otherwise, and "" when no phrase); rec: hop 0 only, else nullptr;
+    // phrase_started: true when turn_main already called begin_hop + P delta + P TTS submit on hop 0
     HopEnd run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool tools_allowed,
-                   const std::string & phrase, PreemptRecord * rec);
+                   const std::string & phrase, PreemptRecord * rec, bool phrase_started = false,
+                   TurnMemoryCapture * mem_cap = nullptr);
     // hop: the hop index (the `hop chat` line, A9); phrase != "": the continuation note goes on this
-    // request's copy of the last user message only (F3)
+    // request's copy of the last user message only (F3); mem_profile/mem_recalled: turn-scoped memory
+    // blocks injected without mutating history_ (stable prefix: system+profile -> history -> recalled+user)
     std::shared_ptr<LlmStream> start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
-                                              const std::string & phrase);
+                                              const std::string & phrase, const std::string & mem_profile = {},
+                                              const std::string & mem_recalled = {});
     // dd: hop 0's dedup (the drain's text goes through it), or nullptr; rec: hop 0 only, else nullptr
     void tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
-                     std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec);
+                     std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec,
+                     const std::vector<std::string> * submitted_chunks = nullptr, TurnMemoryCapture * mem_cap = nullptr);
     ToolRound tool_round_locked(std::unique_lock<std::mutex> & lk, const std::shared_ptr<ResponseCtx> & cur,
-                                const std::vector<ToolCall> & calls);
+                                const std::vector<ToolCall> & calls, std::string * tool_log_out = nullptr);
     std::shared_ptr<ResponseCtx> next_hop_locked(const std::shared_ptr<ResponseCtx> & cur);
     // A19: writes the `preempt` line (§9.1) and increments the /metrics counters (§5.5 order), both from
     // *rec, once.  No-op when rec is null or rec->recorded.  Called with Session::mu held at every site; it
@@ -419,6 +442,9 @@ private:
 
     std::mutex mu_;                        // Session::mu: all state below and every downstream send
     std::condition_variable tool_cv_;      // the tool wait (on mu_)
+    std::condition_variable audio_cv_;     // signaled when output_audio.started fires (or response ends)
+    uint64_t audio_started_gen_ = 0;       // latest gen whose output_audio.started was sent (mu_)
+    std::atomic<bool> resume_mem_on_audio_{false}; // resume MemKernel right after output_audio.started
     uint64_t event_seq_ = 0;               // event_<n>, per connection, from 1
     uint64_t gen_ = 0;                     // the generation fence (§2.3)
     uint64_t begin_seq_ = 0;               // begin_turn / next_hop counter (§4.10.5)

@@ -103,8 +103,22 @@ class RecordedRequest:
     aborted: bool = False  # the client closed the connection before the answer ended
 
     @property
+    def is_memkernel_write(self) -> bool:
+        """MemKernel background write-path calls (extract/sleep/style) are non-streaming."""
+        return (
+            self.method == "POST"
+            and self.path.rstrip("/").endswith("/chat/completions")
+            and isinstance(self.body, dict)
+            and not bool(self.body.get("stream", False))
+        )
+
+    @property
     def is_chat(self) -> bool:
-        return self.method == "POST" and self.path.rstrip("/").endswith("/chat/completions")
+        return (
+            self.method == "POST"
+            and self.path.rstrip("/").endswith("/chat/completions")
+            and not self.is_memkernel_write
+        )
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -122,7 +136,11 @@ class RecordedRequest:
     def last_user_text(self) -> str:
         for message in reversed(self.messages):
             if message.get("role") == "user":
-                return _content_text(message.get("content"))
+                txt = _content_text(message.get("content"))
+                marker = "</recalled_memory>\n\n"
+                if marker in txt:
+                    txt = txt.split(marker, 1)[1]
+                return txt
         return ""
 
 
@@ -191,8 +209,10 @@ class FakeLLM:
         self.port = port
         self.model = model
         self.default_reply: ReplySource = Reply()
+        self.memkernel_handler: Callable[[RecordedRequest], Reply] | None = None
         self._queue: list[ReplySource] = []
         self._requests: list[RecordedRequest] = []
+        self._memkernel_requests: list[RecordedRequest] = []
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._conn_seq = 0
@@ -430,7 +450,10 @@ class FakeLLM:
                     body = body_bytes.decode("utf-8", "replace")
                 record = RecordedRequest(method, path.split("?")[0], headers, body, conn_id, time.monotonic())
                 with self._cond:
-                    self._requests.append(record)
+                    if record.is_memkernel_write:
+                        self._memkernel_requests.append(record)
+                    else:
+                        self._requests.append(record)
                     info.requests += 1
                     info.in_flight = True
                     self._cond.notify_all()
@@ -470,6 +493,26 @@ class FakeLLM:
             writer.write(_head(200, "application/json", len(payload)) + payload)
             await writer.drain()
             return True
+        if req.is_memkernel_write:
+            if self.memkernel_handler is not None:
+                mk_reply = self.memkernel_handler(req)
+                content = mk_reply.text
+            else:
+                rf = req.body.get("response_format") if isinstance(req.body, dict) else None
+                content = '{"ops": []}' if isinstance(rf, dict) else "简洁自然。"
+            payload = json.dumps(
+                {
+                    "id": "chatcmpl-mk",
+                    "object": "chat.completion",
+                    "model": self.model,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                },
+                ensure_ascii=False,
+            ).encode()
+            writer.write(_head(200, "application/json", len(payload)) + payload)
+            await writer.drain()
+            req.completed = True
+            return True
         if not req.is_chat:
             payload = b'{"error":"not found"}'
             writer.write(_head(404, "application/json", len(payload)) + payload)
@@ -486,7 +529,7 @@ class FakeLLM:
             req.completed = True
             return True
 
-        stream = not isinstance(req.body, dict) or req.body.get("stream", True)
+        stream = isinstance(req.body, dict) and bool(req.body.get("stream", False))
         if not stream:
             message: dict[str, Any] = {"role": "assistant", "content": reply.text}
             if reply.tool_calls:

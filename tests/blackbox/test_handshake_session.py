@@ -1363,6 +1363,7 @@ async def test_graceful_shutdown_closes_with_1012(start_gateway, gateway_pool):
         await _closed(ws, 30)
         assert ws.close_code == 1012
         assert {e.type for e in ws.events[n:]} <= {"session.closed"}
-        assert rc is not None and rc != -signal.SIGKILL
+        sigkill = getattr(signal, "SIGKILL", None)
+        assert rc is not None and (sigkill is None or rc != -sigkill)
     finally:
         await _abort_quietly(ws)

@@ -99,6 +99,7 @@ public:
     // Owner thread only: sets CUDA stream priority for both the audio encoder (mtmd) and text decoder (llama).
     void    set_stream_priority(int32_t cuda_prio);
     int32_t get_stream_priority() const;
+    int32_t get_mtmd_stream_priority() const;
 
     // One utterance, mono 16 kHz.  Single-threaded: call from the owner thread only.
     // *cancel may be set from any thread; it is checked before each window encode,

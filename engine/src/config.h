@@ -277,6 +277,18 @@ struct Settings {
     std::string vad_gguf = "~/models/echobridge/silero-vad-6.2.3-f32.gguf";               // VAD_GGUF
     std::string preempt_gguf = "~/models/echobridge/qwen3-0.6b-q4_k_m.gguf";  // PREEMPT_GGUF (C++ only)
 
+    // MemKernel v1.0.0 long-term memory (hard dependency; defaults match MemKernel configs/voice_k32.json)
+    std::string memkernel_embed_gguf = "~/models/echobridge/qwen3-embedding-0.6b-q8_0.gguf";   // MEMKERNEL_EMBED_GGUF
+    std::string memkernel_rerank_gguf = "~/models/echobridge/qwen3-reranker-0.6b-q8_0.gguf";   // MEMKERNEL_RERANK_GGUF
+    std::string memkernel_store_path = "~/.local/share/echobridge/memory.npz";                 // MEMKERNEL_STORE_PATH
+    std::string memkernel_audit_path = "~/.local/share/echobridge/memkernel_llm_audit.jsonl";  // MEMKERNEL_AUDIT_PATH
+    int memkernel_capacity_kb = 128;        // MEMKERNEL_CAPACITY_KB
+    int memkernel_k_cand = 32;              // MEMKERNEL_K_CAND
+    int memkernel_k_one_hop_reserve = 8;    // MEMKERNEL_K_ONE_HOP_RESERVE (< k_cand)
+    int memkernel_max_recalled_items = 14;  // MEMKERNEL_MAX_RECALLED_ITEMS (<= k_cand)
+    int memkernel_read_token_budget = 640;  // MEMKERNEL_READ_TOKEN_BUDGET
+    int memkernel_save_interval_s = 300;    // MEMKERNEL_SAVE_INTERVAL_S (periodic crash-safe save; 0 = shutdown only)
+
     // Test only (Q3, §3.4): ECHOBRIDGE_FAULT_INJECT
     FaultInject fault_inject = FaultInject::None;
 

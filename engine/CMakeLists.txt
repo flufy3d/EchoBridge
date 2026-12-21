@@ -17,6 +17,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(LLAMA_CPP_DIR "$ENV{HOME}/src/llama.cpp" CACHE PATH "llama.cpp fork source tree")
 set(LLAMA_CPP_BUILD_DIR "${LLAMA_CPP_DIR}/build" CACHE PATH "llama.cpp fork build tree")
+get_filename_component(_EB_DEFAULT_MEMKERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../MemKernel" ABSOLUTE)
+set(MEMKERNEL_DIR "${_EB_DEFAULT_MEMKERNEL_DIR}" CACHE PATH "MemKernel source tree (for include/memkernel.h)")
+if(WIN32)
+    set(_EB_DEFAULT_MEMKERNEL_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/memkernel-win")
+else()
+    set(_EB_DEFAULT_MEMKERNEL_BUILD_DIR "${MEMKERNEL_DIR}/build/linux")
+endif()
+set(MEMKERNEL_BUILD_DIR "${_EB_DEFAULT_MEMKERNEL_BUILD_DIR}" CACHE PATH "MemKernel build tree (memkernel.lib / libmemkernel.so)")
 
 set(LLAMA_LIB_DIR "${LLAMA_CPP_BUILD_DIR}/bin")
 # On MSVC/Windows, import libs (.lib) can live in bin/, lib/, src/, ggml/src/, or tools/mtmd/ depending on
@@ -55,8 +63,21 @@ target_include_directories(llama_fork SYSTEM INTERFACE "${LLAMA_CPP_DIR}/vendor"
 target_link_libraries(llama_fork INTERFACE
     ${EB_LIB_mtmd} ${EB_LIB_llama} ${EB_LIB_ggml} ${EB_LIB_ggml-cpu} ${EB_LIB_ggml-base})
 
-set(CMAKE_BUILD_RPATH "${LLAMA_LIB_DIR}")
-set(CMAKE_INSTALL_RPATH "${LLAMA_LIB_DIR}")
+# MemKernel v1.0.0 C11 shared library (linked against the exact same llama.cpp build above)
+if(NOT "${EB_MK_DIR_RESOLVED}" STREQUAL "${MEMKERNEL_BUILD_DIR}")
+    unset(EB_LIB_memkernel CACHE)
+    set(EB_MK_DIR_RESOLVED "${MEMKERNEL_BUILD_DIR}" CACHE INTERNAL "directory EB_LIB_memkernel came from")
+endif()
+find_library(EB_LIB_memkernel NAMES memkernel
+    PATHS "${MEMKERNEL_BUILD_DIR}" "${MEMKERNEL_BUILD_DIR}/Release" "${MEMKERNEL_BUILD_DIR}/lib"
+    NO_DEFAULT_PATH REQUIRED)
+
+add_library(memkernel_lib INTERFACE)
+target_include_directories(memkernel_lib INTERFACE "${MEMKERNEL_DIR}/include")
+target_link_libraries(memkernel_lib INTERFACE ${EB_LIB_memkernel})
+
+set(CMAKE_BUILD_RPATH "${LLAMA_LIB_DIR}:${MEMKERNEL_BUILD_DIR}")
+set(CMAKE_INSTALL_RPATH "${LLAMA_LIB_DIR}:${MEMKERNEL_BUILD_DIR}")
 
 if(MSVC)
     add_compile_options(/utf-8 /W3 /wd4244 /wd4267 /wd4996)
@@ -107,10 +128,11 @@ add_library(echobridge_gateway STATIC
     src/speech.cpp
     src/session.cpp
     src/preempt.cpp
+    src/memory.cpp
     "${EB_HTTPLIB_CPP}")
 # PUBLIC: httplib.h's class layout depends on it, so every user of the header must agree with httplib.cpp
 target_compile_definitions(echobridge_gateway PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
-target_link_libraries(echobridge_gateway PUBLIC echobridge_core OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+target_link_libraries(echobridge_gateway PUBLIC echobridge_core memkernel_lib OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
     target_link_libraries(echobridge_gateway PUBLIC ws2_32 crypt32 psapi)
 endif()
@@ -128,6 +150,7 @@ add_executable(echobridge-gateway-tool
     tools/gw_voices.cpp
     tools/gw_llm.cpp
     tools/gw_speech.cpp
-    tools/gw_preempt.cpp)
+    tools/gw_preempt.cpp
+    tools/gw_memory.cpp)
 target_include_directories(echobridge-gateway-tool PRIVATE tools)
 target_link_libraries(echobridge-gateway-tool PRIVATE echobridge_gateway)

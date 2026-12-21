@@ -307,6 +307,10 @@ int32_t Asr::get_stream_priority() const {
     return impl->lctx ? llama_get_stream_priority(impl->lctx) : 0;
 }
 
+int32_t Asr::get_mtmd_stream_priority() const {
+    return impl->mctx ? mtmd_get_stream_priority(impl->mctx) : 0;
+}
+
 bool Asr::Impl::run(const float * pcm, size_t n, const AsrRequest & req, AsrResult & res, AsrStats & st,
                     const std::atomic<bool> * cancel, AsrDebug * dbg, const std::atomic<int32_t> * live_prio) {
     poll_priority(live_prio);

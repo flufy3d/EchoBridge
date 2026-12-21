@@ -61,6 +61,7 @@ int voices_main(int argc, char ** argv);  // gw_voices.cpp: --voices-check
 int text_json_main(int argc, char ** argv);  // gw_text.cpp: --json-check (review R1/R2: text.h parse_frame)
 int dedup_replay_main(int argc, char ** argv);  // gw_text.cpp: --dedup-replay (phase4_interfaces.md §8.3, step 2)
 int preempt_main(int argc, char ** argv);       // gw_preempt.cpp: --preempt-eval, --preempt-bench (§8.1, §8.2, step 3)
+int memory_main(int argc, char ** argv);        // gw_memory.cpp: --memory-check (prio, tts-contention)
 
 }  // namespace gwtool
 }  // namespace eb

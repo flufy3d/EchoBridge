@@ -231,6 +231,40 @@ std::string hole_list(const std::vector<FrameHole> & v, Clock::time_point t0) {
     return out;
 }
 
+// Estimates the portion of submitted TTS chunks actually played before a barge-in cancel or TTS failure,
+// using Pacer::HopStats::frames (20 ms frames sent to the wire) and chunk_frames (cumulative queued frame
+// boundaries per chunk).  Never invents text; returns "" when zero frames played.
+std::string extract_spoken_on_abort(const std::vector<std::string> & chunks, const HopStats & st) {
+    if (st.frames <= 0 || chunks.empty()) {
+        return std::string();
+    }
+    std::string out;
+    int prev_end = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (prev_end >= st.frames) {
+            break;
+        }
+        if (i < st.chunk_frames.size() && st.chunk_frames[i] <= st.frames) {
+            out += chunks[i];
+            prev_end = st.chunk_frames[i];
+            continue;
+        }
+        // Cut mid-chunk: include proportional UTF-8 code-point prefix based on frames actually played.
+        const int played = st.frames - prev_end;
+        const size_t n_cp = cp_len(chunks[i]);
+        if (n_cp > 0 && played > 0) {
+            const int total_frames = (i < st.chunk_frames.size() && st.chunk_frames[i] > prev_end)
+                                         ? (st.chunk_frames[i] - prev_end)
+                                         : std::max<int>(played, (int) n_cp * 6);
+            const double ratio = std::min(1.0, (double) played / (double) std::max(1, total_frames));
+            const size_t keep = std::max<size_t>(1, std::min(n_cp, (size_t) std::lround(ratio * (double) n_cp)));
+            out += cp_prefix(chunks[i], keep);
+        }
+        break;
+    }
+    return out;
+}
+
 }  // namespace
 
 // =====================================================================================================
@@ -344,8 +378,19 @@ PacerSink Session::make_sink() {
         fmt["type"] = "pcm_s16le";
         fmt["rate"] = kTtsSampleRate;
         ev["format"] = std::move(fmt);  // protocol.py:220-225
-        std::lock_guard<std::mutex> lk(mu_);
-        return send_gen_locked(std::move(ev), gen);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ok = send_gen_locked(std::move(ev), gen);
+            if (ok && gen > audio_started_gen_) {
+                audio_started_gen_ = gen;
+                audio_cv_.notify_all();
+            }
+        }
+        if (ok && resume_mem_on_audio_.exchange(false, std::memory_order_acq_rel) && gw_.memory) {
+            gw_.memory->resume();
+        }
+        return ok;
     };
     sink.frame = [this](uint64_t gen, const uint8_t * frame) {
         Json ev = response_event("response.output_audio.delta", "resp_" + std::to_string(gen), gen);
@@ -1059,6 +1104,7 @@ std::shared_ptr<Session::ResponseCtx> Session::cancel_active_locked(bool send_ca
         close_tool_wait_locked();
     }
     tool_cv_.notify_all();
+    audio_cv_.notify_all();
     if (reset_vad) {
         vad_.reset();
     }
@@ -1077,6 +1123,7 @@ void Session::finish_response_locked(const std::shared_ptr<ResponseCtx> & ctx) {
     }
     pacer_->abort(ctx->gen);
     active_.reset();
+    audio_cv_.notify_all();
     if (tool_wait_.ctx == ctx) {
         close_tool_wait_locked();
     }
@@ -1226,6 +1273,8 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
     PreemptRecord rec;  // F44: this thread's stack only; recorded once (F8), at the latest by the epilogue
     rec.gen = cur->gen;
     rec.t0 = cur->t_completed;
+    TurnMemoryCapture mem_cap;
+    bool mem_ingested = false;
     // A turn exception (A18): end=error, which only `phrases` counts; then failed/llm_error as before.
     // Wrapped, so nothing leaves the thread function from a catch handler either.
     auto turn_failed = [&](const char * what) {
@@ -1256,6 +1305,63 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
     };
     try {
         rec.response_id = cur->response_id;
+
+        // Phase 1 MemKernel read path:
+        // 1. Kick off recall(final_transcript) immediately (raw ASR text, no rewriting).
+        // 2. If prefetch cache already hit (~0.2 ms), we have memory right away with no pause.
+        // 3. On cache miss (or in-flight prefetch), pause MemKernel (~6-9 ms) so Preempt and
+        //    TTS first chunk have uncontended GPU; resume as soon as TTS first audio starts.
+        struct PauseGuard {
+            MemoryEngine * mem = nullptr;
+            std::atomic<bool> * audio_resume_flag = nullptr;
+            bool paused = false;
+            void pause_now(double & out_ms) {
+                if (mem && !paused) {
+                    out_ms = mem->pause();
+                    paused = true;
+                }
+            }
+            void arm_resume_on_audio() {
+                if (audio_resume_flag && paused) {
+                    audio_resume_flag->store(true, std::memory_order_release);
+                }
+            }
+            void resume_now() {
+                if (audio_resume_flag) {
+                    audio_resume_flag->store(false, std::memory_order_release);
+                }
+                if (mem && paused) {
+                    mem->resume();
+                    paused = false;
+                }
+            }
+            ~PauseGuard() { resume_now(); }
+        };
+        PauseGuard pause_guard{gw_.memory.get(), &resume_mem_on_audio_, false};
+        std::shared_ptr<RecallTask> recall_task;
+        MemoryRecallOut mem_out;
+        bool have_recall = false;
+        bool paused_for_backlog_only = false;
+        if (gw_.memory && gw_.memory->ready()) {
+            recall_task = gw_.memory->start_recall(transcript, true);
+            if (recall_task) {
+                if (recall_task->wait_for(std::chrono::milliseconds(2))) {
+                    mem_out = recall_task->result();
+                    have_recall = true;
+                    // Even on a recall cache hit, shield Preempt + TTS first chunk from GPU contention
+                    // if MemKernel's background write worker has queued extraction/embedding jobs.
+                    if (gw_.memory->pending_queue() > 0) {
+                        pause_guard.pause_now(rec.mk_pause_ms);
+                        rec.mk_paused = pause_guard.paused;
+                        paused_for_backlog_only = pause_guard.paused;
+                    }
+                } else {
+                    pause_guard.pause_now(rec.mk_pause_ms);
+                    rec.mk_paused = pause_guard.paused;
+                }
+            }
+        }
+
         std::string phrase;
         if (gw_.preempt) {
             // Hop 0's phrase, without Session::mu (F24).  The deadline counts from t_completed (F36).
@@ -1281,20 +1387,106 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
             }
             rec.phrase = phrase;
         }
-        for (int hop = 0; hop < kMaxHops; ++hop) {
-            const bool tools_allowed = hop < kMaxHops - 1;
-            const std::string & p = hop == 0 ? phrase : kNoPhrase;  // F3: the phrase and its note on hop 0 only
-            hs = HopStream{start_hop_chat(cur, hop, tools_allowed, p), false};
-            if (!hs.s) {
-                break;  // cancelled (also during generate: F31), or the session is ending: no request, no event
+
+        // If we have a preempt phrase P and MemKernel recall is still pending (paused), start P's
+        // TTS playback immediately BEFORE waiting for recall so first-audio latency is unaffected,
+        // then resume MemKernel as soon as TTS first chunk emits output_audio.started.
+        bool phrase_started = false;
+        bool turn_aborted = false;
+        if (!phrase.empty() && recall_task && !have_recall) {
+            rec.t_hop = Clock::now();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!is_current_locked(cur)) {
+                    turn_aborted = true;
+                } else {
+                    pacer_->begin_hop(cur->gen);
+                    Json d = response_event("response.output_text.delta", cur->response_id, cur->gen);
+                    d["delta"] = phrase;
+                    if (!send_locked(std::move(d), cur.get(), false)) {
+                        turn_aborted = true;
+                    } else {
+                        std::vector<std::string> one{phrase};
+                        submit_locked(cur, one);
+                        rec.phrase_sent = true;
+                        phrase_started = true;
+                    }
+                }
             }
-            if (hop == 0) {
-                rec.t_post = Clock::now();
-                rec.have_stream = true;
+            if (!turn_aborted && pause_guard.paused) {
+                const Clock::time_point wait_deadline = Clock::now() + std::chrono::milliseconds(400);
+                std::unique_lock<std::mutex> lk(mu_);
+                while (Clock::now() < wait_deadline) {
+                    if (audio_started_gen_ >= cur->gen || cur->cancel.load() || !is_current_locked(cur) ||
+                        pacer_->tts_failed(cur->gen)) {
+                        break;
+                    }
+                    audio_cv_.wait_for(lk, std::chrono::milliseconds(10));
+                }
             }
-            if (run_hop(cur, hs, tools_allowed, p, hop == 0 ? &rec : nullptr) != HopEnd::Next) {
-                break;
+        }
+
+        // Resume MemKernel now if we paused for a recall miss (either TTS first chunk already started,
+        // or there is no preempt phrase).  If we paused solely for background write-queue backlog on a
+        // cache hit, keep MemKernel paused until output_audio.started fires (via arm_resume_on_audio),
+        // without delaying start_hop_chat().
+        if (paused_for_backlog_only) {
+            pause_guard.arm_resume_on_audio();
+        } else {
+            pause_guard.resume_now();
+        }
+
+        if (!turn_aborted) {
+            // Wait for recall completion (bounded to avoid dead air if MemKernel ever stalls, and
+            // polling cur->cancel so barge-in stays sub-millisecond).
+            if (recall_task && !have_recall) {
+                const Clock::time_point recall_deadline = Clock::now() + std::chrono::milliseconds(450);
+                while (!cur->cancel.load() && Clock::now() < recall_deadline) {
+                    if (recall_task->wait_for(std::chrono::milliseconds(5))) {
+                        mem_out = recall_task->result();
+                        have_recall = true;
+                        break;
+                    }
+                }
+                if (!have_recall && !cur->cancel.load()) {
+                    EB_LOGW(kTag, "memkernel recall timed out after 450 ms response=%s; continuing without memory",
+                            cur->response_id.c_str());
+                }
             }
+            if (have_recall && mem_out.ok) {
+                rec.mk_recall_ms = mem_out.elapsed_ms;
+                rec.mk_cache_hit = mem_out.cache_hit;
+                rec.mk_hits = mem_out.n_hits;
+            }
+
+            const std::string turn_profile = (have_recall && mem_out.ok) ? mem_out.profile_block : std::string();
+            const std::string turn_recalled = (have_recall && mem_out.ok) ? mem_out.recalled_block : std::string();
+
+            for (int hop = 0; hop < kMaxHops; ++hop) {
+                const bool tools_allowed = hop < kMaxHops - 1;
+                const std::string & p = hop == 0 ? phrase : kNoPhrase;  // F3: the phrase and its note on hop 0 only
+                hs = HopStream{start_hop_chat(cur, hop, tools_allowed, p, turn_profile, turn_recalled), false};
+                if (!hs.s) {
+                    if (hop == 0 && phrase_started) {
+                        HopStats st;
+                        pacer_->abort(cur->gen, &st);
+                        mem_cap.spoken_assistant += extract_spoken_on_abort(std::vector<std::string>{phrase}, st);
+                    }
+                    break;  // cancelled (also during generate: F31), or the session is ending: no request, no event
+                }
+                if (hop == 0) {
+                    rec.t_post = Clock::now();
+                    rec.have_stream = true;
+                }
+                if (run_hop(cur, hs, tools_allowed, p, hop == 0 ? &rec : nullptr, hop == 0 && phrase_started, &mem_cap) !=
+                    HopEnd::Next) {
+                    break;
+                }
+            }
+        } else if (phrase_started) {
+            HopStats st;
+            pacer_->abort(cur->gen, &st);
+            mem_cap.spoken_assistant += extract_spoken_on_abort(std::vector<std::string>{phrase}, st);
         }
     } catch (const std::exception & e) {
         turn_failed(e.what());
@@ -1324,10 +1516,21 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
     } catch (...) {
         EB_LOGE(kTag, "turn epilogue failed response=%s", cur->response_id.c_str());
     }
+    // Phase 2 MemKernel write path: non-blocking enqueue (~2 us) once per voice turn (including
+    // interrupted/barge-in turns, recording only the actually spoken assistant text + tool results).
+    if (!mem_ingested && gw_.memory && gw_.memory->ready() && !transcript.empty()) {
+        mem_ingested = true;
+        try {
+            gw_.memory->ingest_turn(transcript, mem_cap.spoken_assistant, mem_cap.tool_text);
+        } catch (...) {
+            EB_LOGW(kTag, "memkernel ingest_turn threw response=%s", cur->response_id.c_str());
+        }
+    }
 }
 
 std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
-                                                   const std::string & phrase) {
+                                                   const std::string & phrase, const std::string & mem_profile,
+                                                   const std::string & mem_recalled) {
     Json messages;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1335,6 +1538,35 @@ std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<Respons
             return nullptr;  // I1/I2: a cancel or supersede during generate sends no request (F31)
         }
         messages = llm_messages_locked();  // [system] + history
+    }
+    // Stable-prefix MemKernel prompt assembly:
+    //   system (instructions verbatim + voice rules + optional profile_block)
+    //   -> recent history
+    //   -> current user message (optional recalled_block labeled as reference-only + user text + continuation note)
+    // history_ itself is never mutated.
+    if (!mem_profile.empty() && messages.is_array() && !messages.empty()) {
+        Json & sys = messages[0];
+        const Json * content = member(sys, "content");
+        if (content && content->is_string()) {
+            sys["content"] = MemoryEngine::format_system_with_profile(content->get<std::string>(), mem_profile);
+        }
+    }
+    Json * current_user = nullptr;
+    if (messages.is_array()) {
+        for (size_t i = messages.size(); i > 0; --i) {
+            Json & m = messages[i - 1];
+            const Json * role = member(m, "role");
+            const Json * content = member(m, "content");
+            if (role && role->is_string() && role->get_ref<const std::string &>() == "user" && content &&
+                content->is_string()) {
+                current_user = &m;
+                break;
+            }
+        }
+    }
+    if (!mem_recalled.empty() && current_user) {
+        (*current_user)["content"] =
+            MemoryEngine::format_user_with_recalled((*current_user)["content"].get<std::string>(), mem_recalled);
     }
     // F3: the continuation note goes on this request's copy of the last user message only; history_ never
     // sees it, and a retried attempt resends the same body (llm.cpp unchanged)
@@ -1373,14 +1605,29 @@ std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<Respons
 }
 
 Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream & hs, bool tools_allowed,
-                                 const std::string & phrase, PreemptRecord * rec) {
+                                 const std::string & phrase, PreemptRecord * rec, bool phrase_started,
+                                 TurnMemoryCapture * mem_cap) {
     // One hop of session.py:1341-1392 through _stream_speech (:1242-1302), plus the Phase 4 phrase on hop 0
     // (phase4_interfaces.md §6.4).  With phrase == "" (hops >= 1, PREEMPT=0, no accepted phrase) the dedup
     // passes everything through, so the hop is exactly the Phase 3 hop (F2).
     std::string full;
+    std::vector<std::string> submitted_chunks;
     std::vector<ToolCall> calls;
     TtsChunker chunker;  // per hop, so first_chunk restarts (§4.9.1); P bypasses it (F5)
     PhraseDedup dd(phrase);
+    bool cap_recorded = false;
+    auto record_aborted_spoken = [&] {
+        if (!mem_cap || cap_recorded) {
+            return;
+        }
+        cap_recorded = true;
+        HopStats st;
+        pacer_->abort(cur->gen, &st);
+        const std::string spoken = extract_spoken_on_abort(submitted_chunks, st);
+        if (!spoken.empty()) {
+            mem_cap->spoken_assistant += spoken;
+        }
+    };
     // The record keeps the dedup's last state on every way out of this hop (a cancel included); the terminal
     // sites below copy it themselves before they record.
     struct DedupCopy {
@@ -1400,10 +1647,17 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         rec->miss_contains = dd.miss_contains();
     };
     const auto t0 = Clock::now();
-    if (rec) {
-        rec->t_hop = t0;  // F16: just before begin_hop
-    }
-    {
+    if (phrase_started) {
+        // turn_main already called begin_hop, emitted P's text delta, and submitted P to TTS before
+        // waiting on MemKernel recall; seed `full` with P and proceed directly to consuming hs.
+        full = phrase;
+        if (!phrase.empty()) {
+            submitted_chunks.push_back(phrase);
+        }
+    } else {
+        if (rec) {
+            rec->t_hop = t0;  // F16: just before begin_hop
+        }
         // F4 / §6.6 rule 2: begin_hop, P's delta and P's submit share this Session::mu section after
         // is_current_locked (the generation fence: no P after response.canceled, F30)
         std::lock_guard<std::mutex> lk(mu_);
@@ -1418,6 +1672,7 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             if (!send_locked(std::move(d), cur.get(), false)) {
                 return HopEnd::Stop;
             }
+            submitted_chunks.push_back(phrase);
             std::vector<std::string> one{phrase};  // its own TTS chunk, not via the chunker (F5)
             submit_locked(cur, one);
             full = phrase;  // D3: text.done = history = P + released cloud text (F7)
@@ -1433,11 +1688,14 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             // LLM's next item (a pause, tool-call arguments, a stall up to LLM_TOTAL_TIMEOUT_S) to see it
             std::unique_lock<std::mutex> lk(mu_);
             if (!is_current_locked(cur)) {
+                lk.unlock();
+                record_aborted_spoken();
                 return HopEnd::Stop;
             }
             if (pacer_->tts_failed(cur->gen)) {
                 lk.unlock();
-                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec);
+                cap_recorded = true;
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec, &submitted_chunks, mem_cap);
                 return HopEnd::Stop;
             }
             continue;
@@ -1445,6 +1703,8 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         if (it.type == LlmItem::Type::Text) {
             std::unique_lock<std::mutex> lk(mu_);
             if (!is_current_locked(cur)) {
+                lk.unlock();
+                record_aborted_spoken();
                 return HopEnd::Stop;
             }
             if (rec && !rec->t_cloud_first) {
@@ -1458,7 +1718,8 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             full += rel;
             if (pacer_->tts_failed(cur->gen)) {
                 lk.unlock();
-                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec);
+                cap_recorded = true;
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec, &submitted_chunks, mem_cap);
                 return HopEnd::Stop;
             }
             if (rel.empty()) {
@@ -1468,11 +1729,16 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             Json d = response_event("response.output_text.delta", cur->response_id, cur->gen);
             d["delta"] = rel;
             if (!send_locked(std::move(d), cur.get(), false)) {
+                lk.unlock();
+                record_aborted_spoken();
                 return HopEnd::Stop;
             }
             std::vector<std::string> chunks = chunker.push(rel);
             if (!chunks.empty() && rec && !rec->t_submit) {
                 rec->t_submit = Clock::now();  // the first continuation chunk (P's submit excluded)
+            }
+            for (const std::string & c : chunks) {
+                submitted_chunks.push_back(c);
             }
             submit_locked(cur, chunks);
             continue;
@@ -1480,6 +1746,8 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         if (it.type == LlmItem::Type::Failed) {
             std::unique_lock<std::mutex> lk(mu_);
             if (!is_current_locked(cur)) {
+                lk.unlock();
+                record_aborted_spoken();
                 return HopEnd::Stop;
             }
             dd.fail();  // A5: Failed only while holding
@@ -1489,7 +1757,8 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
                 // turn ends as a TTS failure: text.done, history, failed/tts_unavailable.  hs is terminal,
                 // so tts_failure does not drain.
                 lk.unlock();
-                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec);
+                cap_recorded = true;
+                tts_failure(cur, hs, std::move(full), {}, tools_allowed, &dd, rec, &submitted_chunks, mem_cap);
                 return HopEnd::Stop;
             }
             // §4.8.11 (session.py:1428-1436): queued audio cut with no audio.done (KEEP bug 57), no text.done.
@@ -1497,7 +1766,14 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             // retries only (≤ 3 attempts, F1).
             EB_LOGW(kTag, "llm failed response=%s error=%s", cur->response_id.c_str(), it.error.c_str());
             HopStats st;
-            pacer_->abort(cur->gen, rec ? &st : nullptr);  // F32: the fail-class tail is measured from these stats
+            pacer_->abort(cur->gen, &st);  // F32: the fail-class tail is measured from these stats
+            if (mem_cap && !cap_recorded) {
+                cap_recorded = true;
+                const std::string spoken = extract_spoken_on_abort(submitted_chunks, st);
+                if (!spoken.empty()) {
+                    mem_cap->spoken_assistant += spoken;
+                }
+            }
             if (rec) {
                 rec->t_failed = Clock::now();
                 rec->st = std::move(st);
@@ -1519,16 +1795,22 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
     {
         std::unique_lock<std::mutex> lk(mu_);
         if (!is_current_locked(cur)) {
+            lk.unlock();
+            record_aborted_spoken();
             return HopEnd::Stop;
         }
         if (pacer_->tts_failed(cur->gen)) {
             lk.unlock();
-            tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec);
+            cap_recorded = true;
+            tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec, &submitted_chunks, mem_cap);
             return HopEnd::Stop;
         }
         std::vector<std::string> tail = chunker.flush();  // split_for_tts on the rest (session.py:1272-1274)
         if (!tail.empty() && rec && !rec->t_submit) {
             rec->t_submit = Clock::now();
+        }
+        for (const std::string & c : tail) {
+            submitted_chunks.push_back(c);
         }
         submit_locked(cur, tail);
     }
@@ -1547,11 +1829,25 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             cp_len(full), calls.size(), st.stall_max_ms, st.holes.size(), int_list(st.capped).c_str(),
             int_list(st.chunk_frames).c_str(), st.lead_trim_ms);
     if (hr == HopResult::TtsFailed) {
-        tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec);
+        cap_recorded = true;
+        tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec, &submitted_chunks, mem_cap);
         return HopEnd::Stop;
     }
     if (hr != HopResult::Done) {
+        if (mem_cap && !cap_recorded) {
+            cap_recorded = true;
+            const std::string spoken = extract_spoken_on_abort(submitted_chunks, st);
+            if (!spoken.empty()) {
+                mem_cap->spoken_assistant += spoken;
+            }
+        }
         return HopEnd::Stop;  // Aborted (a cancel) or SendFailed (stale or closed): nothing more for this id
+    }
+    if (mem_cap && !cap_recorded) {
+        cap_recorded = true;
+        if (!full.empty()) {
+            mem_cap->spoken_assistant += full;
+        }
     }
     std::unique_lock<std::mutex> lk(mu_);
     if (!is_current_locked(cur)) {
@@ -1567,7 +1863,7 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
     if (!calls.empty()) {
         // session.py:1378-1384, 1498-1505
         append_history_locked(assistant_entry(full, calls));
-        const ToolRound r = tool_round_locked(lk, cur, calls);
+        const ToolRound r = tool_round_locked(lk, cur, calls, mem_cap ? &mem_cap->tool_text : nullptr);
         if (r != ToolRound::Answered && r != ToolRound::NoneUsable) {
             return HopEnd::Stop;  // the turn's backstop records end=canceled
         }
@@ -1603,15 +1899,24 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
 }
 
 void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
-                          std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec) {
+                          std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec,
+                          const std::vector<std::string> * submitted_chunks, TurnMemoryCapture * mem_cap) {
     // §4.8.12: session.py:1279-1302 (stop the audio first), :1304-1327 (drain), :1395-1427 (history, tools).
     // Phase 4 (phase4_interfaces.md §6.5): the drain goes through hop 0's dedup, so history holds what the
     // dedup would have released; the hop's stats come from abort(gen, &st) (F32).
+    HopStats abort_st;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        pacer_->abort(cur->gen, rec ? &rec->st : nullptr);
+        pacer_->abort(cur->gen, &abort_st);
         if (rec) {
+            rec->st = abort_st;
             rec->have_stats = true;
+        }
+    }
+    if (mem_cap && submitted_chunks) {
+        const std::string spoken = extract_spoken_on_abort(*submitted_chunks, abort_st);
+        if (!spoken.empty()) {
+            mem_cap->spoken_assistant += spoken;
         }
     }
     EB_LOGW(kTag, "tts unavailable response=%s", cur->response_id.c_str());
@@ -1672,7 +1977,7 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
     }
     if (!calls.empty()) {
         if (is_current_locked(cur)) {
-            const ToolRound r = tool_round_locked(lk, cur, calls);  // the tool runs, no next hop (session.py:1412-1415)
+            const ToolRound r = tool_round_locked(lk, cur, calls, mem_cap ? &mem_cap->tool_text : nullptr);  // the tool runs, no next hop (session.py:1412-1415)
             if (r == ToolRound::Cancelled || r == ToolRound::TimedOut) {
                 // review TF-1: response.canceled was already sent; keep rec->end as Canceled for the backstop
                 return;
@@ -1701,7 +2006,7 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
 }
 
 Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk, const std::shared_ptr<ResponseCtx> & cur,
-                                              const std::vector<ToolCall> & calls) {
+                                              const std::vector<ToolCall> & calls, std::string * tool_log_out) {
     // session.py:1184-1229 (_run_tools) and :1479-1496 (_finish_tool_calls); plan §4.8.6-9.  The assistant
     // entry is already in history.
     std::vector<const ToolCall *> usable;
@@ -1786,6 +2091,12 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
         const auto it = pending_tools_.find(c->id);
         EB_LOGI(kTag, "tool result call=%s name=%s chars=%zu", c->id.c_str(), c->name.c_str(),
                 it != pending_tools_.end() && it->second ? cp_len(*it->second) : (size_t) 0);
+        if (tool_log_out && it != pending_tools_.end() && it->second && !it->second->empty()) {
+            if (!tool_log_out->empty()) {
+                *tool_log_out += "\n";
+            }
+            *tool_log_out += "[" + c->name + "] " + *it->second;
+        }
     }
     write_tool_messages_locked(calls, kToolUnfinished);
     close_tool_wait_locked();
@@ -1944,7 +2255,8 @@ void Session::record_preempt(PreemptRecord * rec) {
             "prefill_ms=%.1f decode_ms=%.1f gen_ms=%.1f post_ms=%.1f first_audio_ms=%.1f cloud_first_ms=%.1f "
             "release_ms=%.1f submit_ms=%.1f dedup=%s miss_lcp=%d miss_contains=%d attempts=%d http=%d stalled=%d "
             "end=%s frames=%d chunk_frames=%s capped=%s holes=%s tail_ms=%.1f "
-            "air=wait_ok:%d,wait_retried:%d,gateway:%d,fail:%d,runaway:%d",
+            "air=wait_ok:%d,wait_retried:%d,gateway:%d,fail:%d,runaway:%d "
+            "mk_recall_ms=%.1f mk_hit=%d mk_paused=%d mk_pause_ms=%.1f mk_hits=%zu",
             r.response_id.c_str(), ull(r.gen), phrase_outcome_name(outcome), stop, verdict.c_str(), cp_len(r.phrase),
             r.r.tokens, r.r.n_prompt, r.r.lock_wait_ms, r.r.prefill_ms, r.r.decode_ms, r.r.gen_ms,
             ms_from(r.t0, r.t_post), first_audio_ms, ms_from(r.t0, r.t_cloud_first), ms_from(r.t0, r.t_release),
@@ -1952,7 +2264,8 @@ void Session::record_preempt(PreemptRecord * rec) {
             http, stalled, preempt_end_name(r.end), r.have_stats ? r.st.frames : 0, chunk_frames.c_str(),
             capped.c_str(), holes.c_str(), tail_ms, air.n[(int) DeadAirClass::WaitOk],
             air.n[(int) DeadAirClass::WaitRetried], air.n[(int) DeadAirClass::Gateway],
-            air.n[(int) DeadAirClass::Fail], air.n[(int) DeadAirClass::Runaway]);
+            air.n[(int) DeadAirClass::Fail], air.n[(int) DeadAirClass::Runaway],
+            r.mk_recall_ms, r.mk_cache_hit ? 1 : 0, r.mk_paused ? 1 : 0, r.mk_pause_ms, r.mk_hits);
 
     // The counters (§5.5 order, A7): dedup and dead_air relaxed, then phrases with release, last
     GatewayCounters & c = gw_.counters;
@@ -1965,6 +2278,40 @@ void Session::record_preempt(PreemptRecord * rec) {
         }
     }
     c.phrases[(int) outcome].fetch_add(1, std::memory_order_release);
+}
+
+// Estimates the portion of submitted TTS chunks actually played before a barge-in cancel or TTS failure,
+// using Pacer::HopStats::frames (20 ms frames sent to the wire) and chunk_frames (cumulative queued frame
+// boundaries per chunk).  Never invents text; returns "" when zero frames played.
+std::string extract_spoken_on_abort(const std::vector<std::string> & chunks, const HopStats & st) {
+    if (st.frames <= 0 || chunks.empty()) {
+        return std::string();
+    }
+    std::string out;
+    int prev_end = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (prev_end >= st.frames) {
+            break;
+        }
+        if (i < st.chunk_frames.size() && st.chunk_frames[i] <= st.frames) {
+            out += chunks[i];
+            prev_end = st.chunk_frames[i];
+            continue;
+        }
+        // Cut mid-chunk: include proportional UTF-8 code-point prefix based on frames actually played.
+        const int played = st.frames - prev_end;
+        const size_t n_cp = cp_len(chunks[i]);
+        if (n_cp > 0 && played > 0) {
+            const int total_frames = (i < st.chunk_frames.size() && st.chunk_frames[i] > prev_end)
+                                         ? (st.chunk_frames[i] - prev_end)
+                                         : std::max<int>(played, (int) n_cp * 6);
+            const double ratio = std::min(1.0, (double) played / (double) std::max(1, total_frames));
+            const size_t keep = std::max<size_t>(1, std::min(n_cp, (size_t) std::lround(ratio * (double) n_cp)));
+            out += cp_prefix(chunks[i], keep);
+        }
+        break;
+    }
+    return out;
 }
 
 }  // namespace eb

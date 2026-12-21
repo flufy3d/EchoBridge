@@ -36,6 +36,7 @@ void usage() {
         "  --dedup-replay [...]          PhraseDedup replay of recorded --llm-check chat streams\n"
         "  --preempt-eval [...]          pre-emptive phrase dump / parity, --prompt-check, --outcome-check\n"
         "  --preempt-bench [...]         pre-emptive phrase timing (idle / TTS / ASR load), cancel latency, vram_mb\n"
+        "  --memory-check MODE [...]     MemKernel GPU priority isolation & TTS contention checks\n"
         "  MODE --help                   the mode's own flags\n");
 }
 
@@ -155,6 +156,9 @@ int main(int argc, char ** argv) {
         }
         if (mode == "--preempt-eval" || mode == "--preempt-bench") {
             return eb::gwtool::preempt_main(argc - 1, argv + 1);
+        }
+        if (mode == "--memory-check") {
+            return eb::gwtool::memory_main(argc - 1, argv + 1);
         }
     } catch (const std::exception & e) {
         fprintf(stderr, "%s: %s\n", mode.c_str(), e.what());

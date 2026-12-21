@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import json
 import math
 import os
@@ -153,6 +154,174 @@ def summarize(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def verify_memkernel_invariants(dll_path: str, npz_path: str) -> tuple[bool, float | None, str]:
+    """Verify mk_store_verify_invariants on a saved .npz snapshot using pure-CPU no-op callbacks."""
+    if not npz_path or not os.path.isfile(npz_path):
+        return False, None, f"snapshot missing: {npz_path}"
+    try:
+        dll_dir = os.path.dirname(os.path.abspath(dll_path))
+        if hasattr(os, "add_dll_directory") and dll_dir:
+            os.add_dll_directory(dll_dir)
+        mk = ctypes.CDLL(dll_path)
+
+        TOK_FN = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        )
+        DETOK_FN = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+        )
+        EMB_FN = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_size_t,
+            ctypes.c_bool, ctypes.c_int32, ctypes.POINTER(ctypes.c_float),
+        )
+        RER_FN = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_size_t, ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
+        )
+
+        class MkModelProvider(ctypes.Structure):
+            _fields_ = [
+                ("user_data", ctypes.c_void_p),
+                ("tokenize", TOK_FN), ("detokenize", DETOK_FN),
+                ("embed", EMB_FN), ("rerank", RER_FN),
+                ("borrowed_embed_llama_model", ctypes.c_void_p),
+                ("borrowed_rerank_llama_model", ctypes.c_void_p),
+                ("embed_gguf_path", ctypes.c_char_p), ("rerank_gguf_path", ctypes.c_char_p),
+                ("n_gpu_layers", ctypes.c_int32), ("rerank_chunk_size", ctypes.c_int32),
+                ("n_threads", ctypes.c_int32), ("flash_attn", ctypes.c_bool),
+            ]
+
+        @TOK_FN
+        def _tok(_ud, text, out_ids, max_ids, out_n):
+            b = text or b""
+            out_n[0] = len(b)
+            if out_ids and max_ids >= len(b):
+                for i, ch in enumerate(b):
+                    out_ids[i] = ch
+            return 0
+
+        @DETOK_FN
+        def _detok(_ud, ids, n_ids, out_buf, cap, out_len):
+            out_len[0] = n_ids
+            if out_buf and cap > n_ids:
+                for i in range(n_ids):
+                    out_buf[i] = ids[i] & 0x7F
+                out_buf[n_ids] = 0
+            return 0
+
+        @EMB_FN
+        def _emb(_ud, _texts, n_texts, _is_q, dim, out_vecs):
+            if out_vecs:
+                ctypes.memset(out_vecs, 0, n_texts * dim * ctypes.sizeof(ctypes.c_float))
+            return 0
+
+        @RER_FN
+        def _rer(_ud, _q, _docs, n_docs, _ins, out_scores):
+            if out_scores:
+                for i in range(n_docs):
+                    out_scores[i] = 0.0
+            return 0
+
+        mk.mk_last_error.restype = ctypes.c_char_p
+        mk.mk_store_pressure.argtypes = [ctypes.c_void_p]
+        mk.mk_store_pressure.restype = ctypes.c_double
+        mk.mk_store_verify_invariants.argtypes = [ctypes.c_void_p]
+        mk.mk_store_verify_invariants.restype = ctypes.c_int
+        mk.mk_store_destroy.argtypes = [ctypes.c_void_p]
+
+        prov = MkModelProvider()
+        prov.tokenize = _tok
+        prov.detokenize = _detok
+        prov.embed = _emb
+        prov.rerank = _rer
+        prov.n_gpu_layers = 0
+        prov.rerank_chunk_size = 8
+        prov.flash_attn = False
+
+        store = ctypes.c_void_p()
+        rc = mk.mk_store_from_file(npz_path.encode("utf-8"), ctypes.byref(prov), None, ctypes.byref(store))
+        if rc != 0 or not store.value:
+            return False, None, f"mk_store_from_file rc={rc}: {mk.mk_last_error().decode('utf-8', 'replace')}"
+        try:
+            pressure = float(mk.mk_store_pressure(store))
+            rc = mk.mk_store_verify_invariants(store)
+            if rc != 0:
+                return False, pressure, f"mk_store_verify_invariants rc={rc}: {mk.mk_last_error().decode('utf-8', 'replace')}"
+            return True, round(pressure, 4), "ok"
+        finally:
+            mk.mk_store_destroy(store)
+    except Exception as exc:
+        return False, None, f"exception: {exc!r}"
+
+
+def make_memkernel_write_reply(req: RecordedRequest, counter: list[int]) -> Reply:
+    """Return a valid provenance-safe MemKernel extraction / sleep / style JSON reply."""
+    counter[0] += 1
+    k = counter[0]
+    body = req.body if isinstance(req.body, dict) else {}
+    rf = body.get("response_format") or {}
+    schema_name = ((rf.get("json_schema") or {}).get("name") or "") if isinstance(rf, dict) else ""
+    msgs = body.get("messages") or []
+    user_blob = "\n".join(str(m.get("content", "")) for m in msgs if isinstance(m, dict) and m.get("role") == "user")
+
+    if "tool_ops" in schema_name:
+        return Reply(
+            text=json.dumps(
+                {"ops": [{"entities": ["voice-tool", f"topic-{k % 16}"], "fact": "Tool check completed normally."}]},
+                ensure_ascii=False,
+            )
+        )
+    if "sleep" in schema_name:
+        ids = [int(x) for x in re.findall(r"\[id=(\d+)\]", user_blob)]
+        if len(ids) >= 2 and k % 3 == 0:
+            ops = [
+                {
+                    "op": "DROP",
+                    "target_ids": [ids[0]],
+                    "owner": "user",
+                    "tier": "durable",
+                    "entities": [f"topic-{k % 24}", "voice"],
+                    "fact": "Duplicate memory removed during sleep.",
+                }
+            ]
+        else:
+            ops = []
+        return Reply(text=json.dumps({"ops": ops}, ensure_ascii=False))
+    if not schema_name and rf == {}:
+        # Style focus plain-text summary
+        return Reply(text="User prefers concise, natural Chinese voice replies.")
+
+    # Default: memkernel_memory_ops (ADD / occasional SUPERSEDE, strictly zero ungrounded hard literals)
+    topics = ["天气", "日程", "咖啡", "音乐", "运动", "阅读", "工作", "出行", "饮食", "睡眠", "电影", "学习"]
+    topic = topics[k % len(topics)]
+    ids = [int(x) for x in re.findall(r"\[id=(\d+)\]", user_blob)]
+    if ids and k % 5 == 0:
+        op_obj = {
+            "op": "SUPERSEDE",
+            "target_ids": [ids[0]],
+            "src": "U",
+            "owner": "user",
+            "tier": "durable",
+            "entities": ["用户", topic],
+            "fact": f"用户更新了关于{topic}的日常偏好，希望回复保持简短自然。",
+            "turn_indices": [0],
+        }
+    else:
+        op_obj = {
+            "op": "ADD",
+            "target_ids": [],
+            "src": "U",
+            "owner": "user",
+            "tier": "core" if k <= 4 else "durable",
+            "entities": ["用户", topic],
+            "fact": f"用户在对话中聊到了{topic}相关安排，偏好简短直接的语音答复。",
+            "turn_indices": [0],
+        }
+    return Reply(text=json.dumps({"ops": [op_obj]}, ensure_ascii=False))
+
+
 async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
     os.environ["ECHOBRIDGE_BB_CMD"] = args.cmd
     if args.env_file:
@@ -162,10 +331,31 @@ async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
     tail_sil = silence(1000)
 
     fake_llm = FakeLLM().start()
+    mk_write_calls = [0]
+    fake_llm.memkernel_handler = lambda req: make_memkernel_write_reply(req, mk_write_calls)
+
+    def wrap_reply(voice_reply: Reply | Any):
+        def _route(req: RecordedRequest) -> Reply:
+            return voice_reply(req) if callable(voice_reply) else voice_reply
+        return _route
+
     overrides = {
         "ECHOBRIDGE_PREEMPT": "1" if args.preempt else "0",
         "ECHOBRIDGE_LOG_LEVEL": "INFO",
     }
+    if args.memkernel_embed:
+        overrides["ECHOBRIDGE_MEMKERNEL_EMBED_GGUF"] = args.memkernel_embed
+    if args.memkernel_rerank:
+        overrides["ECHOBRIDGE_MEMKERNEL_RERANK_GGUF"] = args.memkernel_rerank
+    if args.memkernel_store:
+        overrides["ECHOBRIDGE_MEMKERNEL_STORE_PATH"] = args.memkernel_store
+        overrides["ECHOBRIDGE_MEMKERNEL_AUDIT_PATH"] = args.memkernel_store + ".audit.jsonl"
+        overrides["ECHOBRIDGE_MEMKERNEL_SAVE_INTERVAL_S"] = str(args.memkernel_save_interval_s)
+        for p in (args.memkernel_store, args.memkernel_store + ".epoch", args.memkernel_store + ".tmp"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
     gw = Gateway(fake_llm, overrides=overrides)
 
     samples: list[dict[str, Any]] = []
@@ -239,15 +429,15 @@ async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
             if mode_slot in (0, 2, 4, 6):
                 mode = "normal"
                 text = NORMAL_REPLIES[turn_idx % len(NORMAL_REPLIES)]
-                fake_llm.reset(Reply(text=text, first_delay_s=0.08, chunk_delay_s=0.02))
+                fake_llm.reset(wrap_reply(Reply(text=text, first_delay_s=0.08, chunk_delay_s=0.02)))
             elif mode_slot == 1:
                 mode = "slow_preempt"
                 text = PREEMPT_SLOW_REPLIES[turn_idx % len(PREEMPT_SLOW_REPLIES)]
-                fake_llm.reset(Reply(text=text, first_delay_s=1.0, chunk_delay_s=0.02))
+                fake_llm.reset(wrap_reply(Reply(text=text, first_delay_s=1.0, chunk_delay_s=0.02)))
             elif mode_slot == 3:
                 mode = "cancel"
                 text = "这是一段比较长的回复，用来测试在语音播放刚开始时被用户打断取消的延迟和状态清理是否完全正常。"
-                fake_llm.reset(Reply(text=text, first_delay_s=0.05, chunk_delay_s=0.02))
+                fake_llm.reset(wrap_reply(Reply(text=text, first_delay_s=0.05, chunk_delay_s=0.02)))
             elif mode_slot == 5:
                 mode = "tool"
                 tname = "set_emotion" if (turn_idx // 8) % 2 == 0 else "get_time"
@@ -264,11 +454,11 @@ async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                 def _tool_route(req: RecordedRequest, h0: Reply = hop0, h1: Reply = hop1) -> Reply:
                     return h0 if hop_of(req) == 0 else h1
 
-                fake_llm.reset(_tool_route)
+                fake_llm.reset(wrap_reply(_tool_route))
             else:
                 mode = "cancel_slow"
                 text = "好的我来帮你查一下详细的资料，这部分内容有点多，需要花几秒钟一步步说明。"
-                fake_llm.reset(Reply(text=text, first_delay_s=0.8, chunk_delay_s=0.02))
+                fake_llm.reset(wrap_reply(Reply(text=text, first_delay_s=0.8, chunk_delay_s=0.02)))
 
             try:
                 mark = ws.index()
@@ -399,12 +589,14 @@ async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
 
     vrams = [s["vram_used_mib"] for s in post_warmup if isinstance(s.get("vram_used_mib"), int)]
     all_vrams = [s["vram_used_mib"] for s in samples if isinstance(s.get("vram_used_mib"), int)]
+    all_free = [s["vram_free_mib"] for s in samples if isinstance(s.get("vram_free_mib"), int)]
     rss_vals = [s["rss_mb"] for s in post_warmup if isinstance(s.get("rss_mb"), (int, float))]
 
     vram_start = vrams[0] if vrams else None
     vram_end = vrams[-1] if vrams else None
     vram_max = max(all_vrams) if all_vrams else None
     vram_min = min(all_vrams) if all_vrams else None
+    vram_free_min = min(all_free) if all_free else None
     vram_drift = (vram_end - vram_start) if (vram_start is not None and vram_end is not None) else None
     vram_span = (max(vrams) - min(vrams)) if vrams else None
 
@@ -419,13 +611,33 @@ async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
         if metrics_end.get(k, 0.0) != metrics_start.get(k, 0.0)
     }
 
+    mk_invariants: dict[str, Any] | None = None
+    if args.memkernel_store:
+        dll = args.memkernel_dll or str(Path(args.cmd).resolve().parent / ("memkernel.dll" if os.name == "nt" else "libmemkernel.so"))
+        inv_ok, inv_p, inv_msg = verify_memkernel_invariants(dll, args.memkernel_store)
+        mk_invariants = {
+            "ok": inv_ok,
+            "pressure": inv_p,
+            "message": inv_msg,
+            "write_llm_calls": mk_write_calls[0],
+            "recall_total": metrics_end.get("echobridge_memkernel_recall_total", 0.0),
+            "recall_cache_hit_ratio": metrics_end.get("echobridge_memkernel_recall_cache_hit_ratio", 0.0),
+            "recall_errors": metrics_end.get("echobridge_memkernel_recall_errors_total", 0.0),
+            "write_llm_errors": metrics_end.get("echobridge_memkernel_write_llm_errors_total", 0.0),
+        }
+
     gates = {
         "zero_turn_errors": len(turn_stats["errors"]) == 0,
         "zero_log_errors": len(log_errors) == 0,
-        "vram_max_le_4096": vram_max is not None and vram_max <= 4096,
+        "vram_headroom_ge_1024": vram_free_min is not None and vram_free_min >= 1024,
         "vram_drift_le_50": vram_drift is not None and abs(vram_drift) <= 50,
         "rss_drift_le_50": rss_drift is not None and abs(rss_drift) <= 50,
     }
+    if mk_invariants is not None:
+        gates["memkernel_invariants_ok"] = bool(mk_invariants["ok"])
+        gates["memkernel_zero_errors"] = (
+            mk_invariants["recall_errors"] == 0.0 and mk_invariants["write_llm_errors"] == 0.0
+        )
     gates["all_passed"] = all(gates.values())
 
     report = {
@@ -451,9 +663,11 @@ async def run_soak(args: argparse.Namespace) -> dict[str, Any]:
             "end": vram_end,
             "min_all": vram_min,
             "max_all": vram_max,
+            "free_min_all": vram_free_min,
             "drift_end_minus_start": vram_drift,
             "span_post_warmup": vram_span,
         },
+        "memkernel": mk_invariants,
         "rss_mb": {
             "start_post_warmup": rss_start,
             "end": rss_end,
@@ -484,6 +698,11 @@ def main() -> int:
     ap.add_argument("--sample-s", type=float, default=10.0, help="VRAM/RSS polling interval in seconds")
     ap.add_argument("--reconnect-every", type=int, default=20, help="Reconnect WebSocket every N turns")
     ap.add_argument("--preempt", type=int, default=1, help="Enable preempt engine (1 or 0)")
+    ap.add_argument("--memkernel-embed", default="", help="MemKernel embedding GGUF path")
+    ap.add_argument("--memkernel-rerank", default="", help="MemKernel reranker GGUF path")
+    ap.add_argument("--memkernel-store", default="", help="MemKernel .npz store path for soak")
+    ap.add_argument("--memkernel-save-interval-s", type=int, default=120, help="Periodic crash-safe save interval (s)")
+    ap.add_argument("--memkernel-dll", default="", help="Path to memkernel.dll / libmemkernel.so for invariant check")
     ap.add_argument("--out", default="var/bench/phase9/p5_verify/soak_1h.json", help="Output JSON report path")
     args = ap.parse_args()
 

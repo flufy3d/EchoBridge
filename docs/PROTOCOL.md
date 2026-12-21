@@ -10,8 +10,8 @@ EchoBridge exposes a **Doubao-compatible Realtime WebSocket API** at `/echobridg
 |---|---|---|
 | `GET /` | None | Service name, version (`0.2.0`), and WebSocket path (`/echobridge/ws`). |
 | `GET /healthz` | None | Liveness: `ok`, `service`, `version`, `uptime_s`, `rss_mb`, `active_session`. |
-| `GET /readyz` | None | Readiness (200 when ready, 503 while loading/shutting down): per-worker status (`vad`, `asr`, `tts`, `preempt`), per-engine VRAM, and GPU free memory. |
-| `GET /metrics` | None | Prometheus text metrics (uptime, RSS, active sessions, ASR/TTS/LLM/preempt latencies and counters). |
+| `GET /readyz` | None | Readiness (200 when ready, 503 while loading/shutting down): per-worker status (`vad`, `asr`, `tts`, `preempt`, `memkernel` — including version, `models_ready`, `store_state`, `pressure`, `pending_queue`), per-engine VRAM, and whole-card GPU memory (`used_mb`, `free_mb`, `total_mb`). |
+| `GET /metrics` | None | Prometheus text metrics (uptime, RSS, active sessions, ASR/TTS/LLM/preempt latencies and counters, plus MemKernel recall p50/p95, cache hit ratio, pause count/latency, pending write queue, store pressure, and write LLM errors). |
 | `GET /voices` | Bearer token | Public voice registry (`default` + `voices[{id, name, description, default}]`). Never leaks file paths or secrets. |
 
 ---
@@ -92,5 +92,5 @@ Client                                 echobridge-server
 4. **Greeting (`speech_text_buffer`)**: Merges `append` + `commit` by `speech_id`, skips LLM, skips `output_text.delta`, and serves directly from the pinned TTS cache when warm.
 5. **Tool calling**: Client Volc-format tool declarations are converted to OpenAI `tools`; `ask_expert` is filtered out automatically (main LLM is already cloud LLM). Pending tool calls wait up to `ECHOBRIDGE_TOOL_TIMEOUT_S` (default 25 s); timeout emits `response.canceled` so clients clear pending tool state.
 6. **Pre-emptive phrase (`ECHOBRIDGE_PREEMPT=1`)**: Runs Qwen3-0.6B locally in parallel with the cloud LLM. If the local short phrase finishes before cloud content arrives, it speaks immediately and `PhraseDedup` seamlessly strips any overlapping prefix from the cloud continuation. Set `ECHOBRIDGE_PREEMPT=0` to disable.
-7. **In-memory history**: Each WebSocket session holds up to the last 60 messages in memory (preserving complete `assistant(tool_calls)` + `role=tool` chains on trim); greeting and `reasoning_content` are excluded.
+7. **In-memory history & long-term memory**: Each WebSocket session holds up to the last 60 messages in memory (preserving complete `assistant(tool_calls)` + `role=tool` chains on trim; greeting and `reasoning_content` excluded). Cross-session long-term memory is provided transparently by MemKernel v1.0.0 without changing any external WebSocket event or schema (see [`docs/MEMKERNEL.md`](MEMKERNEL.md)).
 8. **TTS failure preservation**: If TTS fails mid-turn, the server briefly drains the remaining LLM text (up to `ECHOBRIDGE_TTS_FAILURE_DRAIN_S`, default 2 s), delivers `response.output_text.done`, preserves conversation/tool history, and finishes with `response.done(status="failed", reason="tts_unavailable")`.
