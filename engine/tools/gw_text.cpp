@@ -785,6 +785,19 @@ const std::map<std::string, CaseFn> & groups() {
              run.check(c, c.at("want"),
                        is_hotword_echo(c.at("in").get<std::string>(), c.at("hotwords").get<std::vector<std::string>>()));
          }},
+        {"is_self_echo",
+         [](const Json & c, Run & run) {
+             run.check(c, c.at("want"),
+                       is_self_echo(c.at("heard").get<std::string>(), c.at("spoken").get<std::string>()));
+         }},
+        {"lookup_tools",
+         [](const Json & c, Run & run) {
+             Json got = Json::object();
+             for (const auto & kv : lookup_tools_from(c.at("event"), c.at("session"))) {
+                 got[kv.first] = kv.second;
+             }
+             run.check(c, c.at("want"), got);
+         }},
         {"parse_hotwords",
          [](const Json & c, Run & run) {
              const auto r = parse_hotwords(c.at("in"));

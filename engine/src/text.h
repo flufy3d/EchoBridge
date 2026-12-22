@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -110,6 +111,12 @@ bool is_stop_command(const std::string & text);
 // asr.py is_hotword_echo (asr.py:59-91): ≥ 3 stripped terms; casefold + drop [\s\W_]+; ≥ 3 term hits
 // removed once each; prefixes technicalterms/hotwords/terms/专有名词/热词 removed; ≤ 2 code points left.
 bool is_hotword_echo(const std::string & text, const std::vector<std::string> & hotwords);
+
+// Did the microphone pick up our own voice?  heard: a final transcript; spoken: the text of the answer that was
+// playing.  Both are alnum_fold()ed.  True when heard stands in spoken, or does so without modal particles and with
+// at most |heard| / 8 edits; below 4 code points ("好呀", too common to judge) only when it is a whole clause of spoken:
+// the VAD cuts at its pauses.  Text only: the caller checks that the segment overlapped the playback.
+bool is_self_echo(const std::string & heard, const std::string & spoken);
 
 // ---- Phase 4: the pre-emptive phrase (plan §2.6-2.9) ------------------------------------------------
 // Contract: var/bench/phase9/phase4_interfaces.md §5.2 (step 2).  Selftest groups phrase_stop, phrase_step,
@@ -267,6 +274,12 @@ std::optional<AsrOverride> asr_override_from(const Json & event, const Json & se
 // extension.preempt.system_prompt (or extension.preempt.extra.system_prompt), checked on event then
 // session.  Stripped, UTF-8 capped at 1500 code points; nullopt if absent/empty/non-string.
 std::optional<std::string> preempt_system_prompt_from(const Json & event, const Json & session);
+
+// extension.lookup.tools on session.create (event, then session): {tool name: filler}.  These tools only look
+// something up, so an interrupted call may finish in the background; the filler ("我查一下哦。", "" = none) is spoken
+// by the gateway when the model calls the tool without saying anything itself.  Names and fillers are stripped,
+// fillers capped at 40 code points; anything malformed is skipped.  Empty = the feature is off.
+std::map<std::string, std::string> lookup_tools_from(const Json & event, const Json & session);
 
 // session.py _as_bool (§4.5.2): bool true, a non-zero number, or a string in {1,true,yes,on}
 // (stripped, case-insensitive).

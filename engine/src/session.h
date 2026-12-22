@@ -56,6 +56,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -277,6 +278,23 @@ public:
     bool closed() const { return closed_flag_.load(); }
 
 private:
+    // Lookup calls (extension.lookup.tools) of one hop.  When the user interrupts before the result was told, it is
+    // not thrown away but told later (maybe_announce) or put into the next turn's request.
+    struct Lookup {
+        std::string question;                                      // what the user had asked
+        std::vector<ToolCall> calls;
+        std::map<std::string, std::optional<std::string>> results; // call_id -> result
+        std::chrono::steady_clock::time_point started{};
+        bool done() const {
+            for (const auto & kv : results) {
+                if (!kv.second) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
     // One response (§2.3): response_id = "resp_<gen>".  Shared with the turn thread and TTS jobs (the
     // aliasing cancel pointer keeps it alive inside queued jobs).
     struct ResponseCtx {
@@ -288,11 +306,15 @@ private:
                                            // which every setter of this flag also calls; speech.h stop rule)
         bool terminated = false;           // Session::mu: at most one terminal event (bug 36)
         bool greeting = false;
+        std::string question;              // the user's words this response answers ("" for a greeting); set before
+                                           // the turn thread starts, carried over to the next hop
         std::shared_ptr<LlmStream> llm;    // Session::mu: the stream this response consumes now (the hop
                                            // chat), aborted by cancel_active; null for a greeting
         std::chrono::steady_clock::time_point t_completed{};  // hop 0 of a voice turn: right after
                                            // transcription.completed was sent (on_vad_final); epoch otherwise
                                            // (A15).  Set before the turn thread starts, read only by it.
+        std::vector<Lookup> untold;        // Session::mu: finished lookups this response is to tell about
+        std::optional<Lookup> answered;    // Session::mu: the one that finished in this response, for the next hop
     };
 
     // How a voice turn's hop 0 ended, for the `preempt` line (phase4_interfaces.md §5.5, §9.1).
@@ -340,6 +362,13 @@ private:
         std::vector<ToolCall> calls;       // every call of the hop, undeclared ones included
     };
 
+    // One response's speech as the device plays it, to recognise our own voice in the microphone.
+    struct SpokenAudio {
+        uint64_t gen = 0;
+        std::string text;                                                  // submitted to the TTS
+        std::optional<std::chrono::steady_clock::time_point> first_at, last_at;  // first / last frame sent
+    };
+
     // What the turn thread's hop loop does next.
     enum class HopEnd { Next, Stop };
     // How one tool round (FC event + wait + tool messages) ended.
@@ -372,12 +401,17 @@ private:
     std::shared_ptr<ResponseCtx> begin_turn(std::unique_lock<std::mutex> & lk);
     // text: the greeting text (ctx->greeting) or the transcript (exactly the string appended to history)
     void start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::string text);
+    // Reader only (it begins a turn).  Drops expired lookups; when one is done and nobody is speaking, starts a
+    // response that tells its result.  Called per audio frame and per tool result; a no-op without lookups.
+    void maybe_announce(std::unique_lock<std::mutex> & lk);
 
     // ---- turn thread ----
     // Hop 0 of a voice turn: Preempt::generate (without Session::mu) -> preempt_phrase -> the one cloud
     // request with the continuation note -> run_hop with the phrase (phase4_interfaces.md §6.2).
     void turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript);
     void greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text);
+    // Tells the result of an interrupted lookup: one cloud request without tools, no preempt phrase.
+    void announce_main(std::shared_ptr<ResponseCtx> cur, Lookup lookup);
     // Per-turn capture for MemKernel write path (Phase 2): actual spoken assistant text (P + continuation,
     // or played prefix on barge-in) and tool results across hops, passed to mk_session_ingest_turn once.
     struct TurnMemoryCapture {
@@ -394,13 +428,14 @@ private:
     // hop: the hop index (the `hop chat` line, A9); recent_turns: immutable snapshot from MemKernel live window;
     // turn_hops: per-turn transient tool-call/tool-result messages; phrase != "": continuation note on hop 0;
     // mem_profile/mem_recalled: turn-scoped memory blocks (stable prefix: system+profile -> recent_turns ->
-    // recalled+user -> turn_hops).
+    // recalled+user -> turn_hops); lookup_msgs: interrupted lookups (lookup_messages), before the user message.
     std::shared_ptr<LlmStream> start_hop_chat(const std::shared_ptr<ResponseCtx> & cur, int hop, bool tools_allowed,
                                               const std::string & transcript,
                                               const std::vector<MemoryRecentTurn> & recent_turns,
                                               const Json & turn_hops, const std::string & phrase,
                                               const std::string & mem_profile = {},
-                                              const std::string & mem_recalled = {});
+                                              const std::string & mem_recalled = {},
+                                              const Json & lookup_msgs = Json::array());
     // dd: hop 0's dedup (the drain's text goes through it), or nullptr; rec: hop 0 only, else nullptr
     void tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & hs, std::string full,
                      std::vector<ToolCall> calls, bool tools_allowed, PhraseDedup * dd, PreemptRecord * rec,
@@ -432,6 +467,17 @@ private:
     void submit_locked(const std::shared_ptr<ResponseCtx> & ctx, std::vector<std::string> & chunks);
     Json build_tool_messages_locked(const std::vector<ToolCall> & calls, const char * missing_text) const;
     void close_tool_wait_locked();
+    std::optional<Lookup> waiting_lookup_locked(const ResponseCtx & ctx) const;  // the open tool wait's lookup calls
+    bool told_locked(const ResponseCtx & ctx) const;  // enough of the answer was heard to count its lookups as told
+    void keep_lookups_locked(ResponseCtx & ctx);      // the running and the untold ones -> lookups_
+    // For a turn that starts now: the finished lookups (moved out) and a copy of the running ones.
+    std::vector<Lookup> take_lookups_locked();
+    // [assistant(tool_calls), tool(...)...] of one lookup, each result labelled with the question it belongs to
+    static void append_lookup_messages(const Lookup & lookup, Json & out);
+    static void append_lookup_log(const Lookup & lookup, std::string & tool_text);
+    std::string lookup_filler(const std::vector<ToolCall> & calls, const std::string & phrase) const;
+    bool heard_self_locked(const std::string & text, std::chrono::steady_clock::time_point start,
+                           std::chrono::steady_clock::time_point end) const;
     std::string asr_context() const;
     const std::vector<std::string> & hotwords() const;
     std::string fault_text(const std::string & text) const;
@@ -465,6 +511,11 @@ private:
                                            // releases it
     LlmStreams streams_;                   // its mutex = Session::streams_mu (leaf)
     uint64_t asr_segment_ = 0;             // AsrStream::begin()'s token of the open segment, for final()
+    bool segment_announced_ = false;       // transcription.started was sent for the open segment
+    SpokenAudio spoken_[2];                // the latest response with speech, and the one before it
+    std::map<std::string, std::string> lookup_tools_;  // extension.lookup.tools: name -> filler; immutable after
+                                           // session.create (the turn thread reads it unlocked)
+    std::deque<Lookup> lookups_;           // interrupted lookups, oldest first
     std::string system_prompt_;            // built once at session.create (§4.8.1)
     std::string preempt_system_prompt_;    // optional client override from extension.preempt.system_prompt
     std::string preempt_persona_;          // compact persona snippet from session.instructions for Preempt

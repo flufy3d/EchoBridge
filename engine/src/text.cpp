@@ -1205,6 +1205,55 @@ bool is_hotword_echo(const std::string & text, const std::vector<std::string> & 
     return remainder.size() <= 2;
 }
 
+bool is_self_echo(const std::string & heard, const std::string & spoken) {
+    U32 h = alnum_fold_u(decode(heard));
+    U32 s = alnum_fold_u(decode(spoken));
+    if (h.size() >= 4 && s.find(h) != U32::npos) {
+        return true;
+    }
+    if (h.size() < 4) {
+        U32 clause;
+        for (char32_t c : decode(spoken) + U"。") {
+            if (!is_phrase_stop(c)) {
+                alnum_fold_append(c, clause);
+            } else if (!clause.empty() && clause == h) {
+                return true;
+            } else {
+                clause.clear();
+            }
+        }
+        return false;
+    }
+    // The ASR often mixes up the unstressed particles ("天气呀" -> "天气啊", "一下哦" -> "一下").
+    constexpr U32V kParticles = U"啊呀哦噢喔呢嘛吧吗啦哈嗯呃哎诶唉哇咯";
+    for (U32 * t : {&h, &s}) {
+        t->erase(std::remove_if(t->begin(), t->end(), [&](char32_t c) { return kParticles.find(c) != U32V::npos; }),
+                 t->end());
+    }
+    if (h.size() < 4) {
+        return false;
+    }
+    if (s.find(h) != U32::npos) {
+        return true;
+    }
+    const size_t allowed = h.size() / 8;
+    if (allowed == 0) {
+        return false;
+    }
+    // Edit distance of h to its best substring of s: a free start (row 0 is all zeros) and a free end (the minimum
+    // of the last row).
+    std::vector<size_t> prev(s.size() + 1, 0), cur(s.size() + 1, 0);
+    for (size_t i = 1; i <= h.size(); ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= s.size(); ++j) {
+            const size_t change = prev[j - 1] + (h[i - 1] == s[j - 1] ? 0 : 1);
+            cur[j] = std::min({change, prev[j] + 1, cur[j - 1] + 1});
+        }
+        std::swap(prev, cur);
+    }
+    return *std::min_element(prev.begin(), prev.end()) <= allowed;
+}
+
 // ---- Phase 4: the pre-emptive phrase (plan §2.6-2.9; phase4_interfaces.md §5.2) ---------------------
 
 bool is_phrase_stop(char32_t c) { return is_punct(c); }
@@ -1578,6 +1627,29 @@ std::optional<std::string> preempt_system_prompt_from(const Json & event, const 
         return s;
     }
     return std::nullopt;
+}
+
+std::map<std::string, std::string> lookup_tools_from(const Json & event, const Json & session) {
+    std::map<std::string, std::string> out;
+    for (const Json * container : {&event, &session}) {
+        const Json * extension = get_object(*container, "extension");
+        const Json * lookup = extension ? get_object(*extension, "lookup") : nullptr;
+        const Json * tools = lookup ? get_object(*lookup, "tools") : nullptr;
+        if (!tools) {
+            continue;
+        }
+        constexpr size_t kMaxFillerCp = 40;
+        for (auto it = tools->begin(); it != tools->end(); ++it) {
+            const std::string name = py_strip(it.key());
+            if (name.empty() || !it.value().is_string()) {
+                continue;
+            }
+            const std::string filler = py_strip(it.value().get_ref<const std::string &>());
+            out[name] = cp_len(filler) > kMaxFillerCp ? cp_prefix(filler, kMaxFillerCp) : filler;
+        }
+        break;
+    }
+    return out;
 }
 
 bool py_truthy_flag(const Json & v) {

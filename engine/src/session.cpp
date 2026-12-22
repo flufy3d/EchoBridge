@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <iterator>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -37,6 +38,16 @@ constexpr const char * kTag = "session";
 constexpr const char * kBackend = "echobridge-cpp";
 constexpr const char * kToolUnavailable = "该工具不可用，请直接回答。";    // session.py:1495
 constexpr const char * kToolUnfinished = "工具调用未完成，请勿重复调用。";  // session.py:1419, 1488
+
+// Our own voice in the microphone: the device plays a frame and hears it back up to this long after it was sent
+// (network, playback and capture buffers; about 0.55 s measured on the X10A).
+constexpr std::chrono::milliseconds kEchoLag{800};
+constexpr std::chrono::milliseconds kEchoLead{200};     // slack of the segment start (speech_ms is approximate)
+// Interrupted lookups
+constexpr std::chrono::milliseconds kAnnounceQuiet{1200};  // after the last audio frame, before speaking up unasked
+constexpr std::chrono::seconds kLookupTtl{120};            // an older result is no longer worth telling
+constexpr size_t kMaxLookups = 3;
+constexpr std::chrono::milliseconds kToldAfter{1000};      // a result counts as told after this much of the answer
 // FIX #6 (§4.8.6): at most 4 requests, the last with tool_choice "none" (Py: range(3), session.py:1341)
 constexpr int kMaxHops = 4;
 
@@ -390,7 +401,15 @@ PacerSink Session::make_sink() {
         Json ev = response_event("response.output_audio.delta", "resp_" + std::to_string(gen), gen);
         ev["delta"] = b64_encode(frame, kFrameBytes);  // encoded before Session::mu is taken
         std::lock_guard<std::mutex> lk(mu_);
-        return send_gen_locked(std::move(ev), gen);
+        const bool ok = send_gen_locked(std::move(ev), gen);
+        if (ok && spoken_[0].gen == gen) {
+            const Clock::time_point now = Clock::now();
+            if (!spoken_[0].first_at) {
+                spoken_[0].first_at = now;
+            }
+            spoken_[0].last_at = now;
+        }
+        return ok;
     };
     sink.done = [this](uint64_t gen) {
         Json ev = response_event("response.output_audio.done", "resp_" + std::to_string(gen), gen);
@@ -491,6 +510,7 @@ void Session::cleanup_locked() {
     // wakes waiters or takes a lock that is never held while blocking.
     discard_speculative_locked(true);
     cancel_active_locked(false, true, "close");
+    lookups_.clear();
     streams_.close();  // refuses new starts, aborts the rest without the post-abort warm (§4.4.5 step 3)
     vad_.reset();
     cleaned_ = true;
@@ -715,6 +735,7 @@ void Session::on_session_create_locked(const Json & ev) {
     const size_t n_volc = (tools && tools->is_array()) ? tools->size() : 0;
     tools_openai_ = convert_tools(tools ? *tools : Json::array());
     tool_names_ = available_tool_names(tools_openai_);
+    lookup_tools_ = lookup_tools_from(ev, *session);
     if (std::optional<AsrOverride> o = asr_override_from(ev, *session)) {
         session_hotwords_ = o->hotwords;
         session_context_ = o->context;
@@ -744,9 +765,10 @@ void Session::on_session_create_locked(const Json & ev) {
     // session.py:381: the LLM prewarm; no TTS warm, every voice's greeting is pinned before ready (§4.9.3)
     start_warm_locked();
     EB_LOGI(kTag, "session created id=%s device=%s model=%s voice=%s voice_name=%s fallback=%d tools=%zu "
-            "filtered=%zu full_duplex=%d", session_id_.c_str(), device_id_.c_str(), model_.c_str(), voice_.c_str(),
+            "filtered=%zu full_duplex=%d lookup_tools=%zu", session_id_.c_str(), device_id_.c_str(), model_.c_str(), voice_.c_str(),
             voice_name_.c_str(), voice_fallback_ ? 1 : 0, tools_openai_.size(),
-            n_volc > tools_openai_.size() ? n_volc - tools_openai_.size() : 0, full_duplex_ ? 1 : 0);
+            n_volc > tools_openai_.size() ? n_volc - tools_openai_.size() : 0, full_duplex_ ? 1 : 0,
+            lookup_tools_.size());
 }
 
 void Session::start_warm_locked() {
@@ -791,6 +813,7 @@ void Session::on_audio(const Json & ev) {
         const std::string & seg = vad_.segment();
         gw_.asr_stream->audio(pcm_samples(seg), seg.size() / 2);
     }
+    maybe_announce(lk);
 }
 
 void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
@@ -799,7 +822,8 @@ void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
             // session.py:568-577: warm the LLM socket while the user talks; transcription.started only
             // when no response is active (in full duplex during a response it is withheld for good)
             start_warm_locked();
-            if (!active_) {
+            segment_announced_ = !active_;
+            if (segment_announced_) {
                 Json s = Json::object();
                 s["type"] = "conversation.item.input_audio_transcription.started";
                 s["item_id"] = ev.item_id;
@@ -840,25 +864,27 @@ void Session::on_vad_event(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
 }
 
 void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
-    // session.py:584-745; plan §4.7.5
-    const bool app_canceled = !active_ && barge_in_ctx_;
-    const std::string barge_id = active_ ? active_->response_id : barge_in_ctx_ ? barge_in_ctx_->response_id : "-";
-    barge_in_ctx_.reset();
+    // session.py:584-745; plan §4.7.5.  CHG: an answer that is playing is canceled only once the ASR has heard
+    // words that are not our own (Py canceled first, so noise and echo killed the answer).  The early pass has
+    // normally finished by now, so the cancel is not noticeably later.
+    const Clock::time_point speech_end = Clock::now() - std::chrono::milliseconds(gw_.settings.vad_endpoint_ms);
+    const Clock::time_point speech_start = speech_end - std::chrono::milliseconds(ev.speech_ms);
+    const bool announced = segment_announced_;
+    // A segment without words.  While an answer plays, the client never saw this segment (no started), so a
+    // failed event would only disturb it.
+    auto reject = [&](const char * error) {
+        if (announced || !active_) {
+            send_locked(asr_failed_event(ev.item_id, error), nullptr, false);
+        }
+    };
 
     // Step 1: too short.  No cancel of a full-duplex answer.
     if (ev.pcm.empty() || ev.speech_ms < gw_.settings.vad_min_speech_ms) {
         EB_LOGI(kTag, "vad segment too short item=%s speech_ms=%d bytes=%zu", ev.item_id.c_str(), ev.speech_ms,
                 ev.pcm.size());
         discard_speculative_locked(true);
-        send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        reject("empty speech");
         return;
-    }
-    // Step 2: gateway barge-in (only full duplex feeds the VAD during a response).  Kept even when the ASR
-    // then rejects the segment (KEEP, §4.7.5 step 2).
-    bool barge = false;
-    if (active_) {
-        cancel_active_locked(true, !full_duplex_, "barge_in");
-        barge = true;
     }
     if (!engine_ok_locked()) {
         discard_speculative_locked(false);
@@ -901,14 +927,32 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
     const std::string text = py_strip(fault_text(res.text));
     if (text.empty() || !has_speakable(text)) {
         discard_speculative_locked(false);
-        send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        reject("empty speech");
         return;
     }
     if (is_hotword_echo(text, hotwords())) {
         EB_LOGW(kTag, "discarding ASR hotword echo item=%s chars=%zu", ev.item_id.c_str(), cp_len(text));
         discard_speculative_locked(false);
-        send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        reject("empty speech");
         return;
+    }
+    if (heard_self_locked(text, speech_start, speech_end)) {
+        EB_LOGI(kTag, "discarding self echo item=%s chars=%zu speech_ms=%d active=%s", ev.item_id.c_str(),
+                cp_len(text), ev.speech_ms, active_ ? active_->response_id.c_str() : "-");
+        discard_speculative_locked(false);
+        if (announced) {
+            send_locked(asr_failed_event(ev.item_id, "empty speech"), nullptr, false);
+        }
+        return;
+    }
+    // Step 2: gateway barge-in (only full duplex feeds the VAD during a response)
+    const bool app_canceled = !active_ && barge_in_ctx_;
+    const std::string barge_id = active_ ? active_->response_id : barge_in_ctx_ ? barge_in_ctx_->response_id : "-";
+    barge_in_ctx_.reset();
+    bool barge = false;
+    if (active_) {
+        cancel_active_locked(true, !full_duplex_, "barge_in");
+        barge = true;
     }
     // Phase 4 (D1): no speculative cloud stream to adopt; the turn thread starts the one hop-0 request.
     EB_LOGI(kTag, "asr completed item=%s chars=%zu speech_ms=%d wall_ms=%.1f", ev.item_id.c_str(), cp_len(text),
@@ -931,6 +975,7 @@ void Session::on_vad_final(std::unique_lock<std::mutex> & lk, VadEvent & ev) {
     // LLM, never history.  FIX #8: also after a gateway barge-in (Py returned at session.py:705-713).
     if (is_stop_command(text)) {
         EB_LOGI(kTag, "stop command item=%s chars=%zu", ev.item_id.c_str(), cp_len(text));
+        lookups_.clear();
         std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
         if (!ctx) {
             return;
@@ -981,19 +1026,69 @@ void Session::on_speech(const Json & ev, bool commit) {
 }
 
 void Session::on_tool_results(const Json & ev) {
-    // session.py:975-979; protocol.py:287-316.  Unknown, late and duplicate ids are ignored.
+    // session.py:975-979; protocol.py:287-316.  Unknown and duplicate ids are ignored; so are late ones, except
+    // the results of interrupted lookups.
     std::vector<ToolResult> results = extract_tool_results(ev);
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     bool any = false;
     for (ToolResult & r : results) {
         auto it = pending_tools_.find(r.call_id);
         if (it != pending_tools_.end() && !it->second) {
             it->second = std::move(r.text);
             any = true;
+            continue;
+        }
+        for (Lookup & l : lookups_) {
+            auto li = l.results.find(r.call_id);
+            if (li != l.results.end() && !li->second) {
+                li->second = std::move(r.text);
+                EB_LOGI(kTag, "interrupted lookup answered call=%s chars=%zu waited_ms=%.0f", r.call_id.c_str(),
+                        cp_len(*li->second), ms_since(l.started));
+                break;
+            }
         }
     }
     if (any) {
         tool_cv_.notify_all();
+    }
+    maybe_announce(lk);
+}
+
+void Session::maybe_announce(std::unique_lock<std::mutex> & lk) {
+    if (lookups_.empty() || closed_) {
+        return;
+    }
+    const Clock::time_point now = Clock::now();
+    for (auto it = lookups_.begin(); it != lookups_.end();) {
+        if (now - it->started > kLookupTtl) {
+            EB_LOGI(kTag, "interrupted lookup expired done=%d", it->done() ? 1 : 0);
+            it = lookups_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (active_ || vad_.active() || (spoken_[0].last_at && now - *spoken_[0].last_at < kAnnounceQuiet)) {
+        return;
+    }
+    const auto ready = std::find_if(lookups_.begin(), lookups_.end(), [](const Lookup & l) { return l.done(); });
+    if (ready == lookups_.end()) {
+        return;
+    }
+    Lookup lookup = std::move(*ready);
+    lookups_.erase(ready);
+    std::shared_ptr<ResponseCtx> ctx = begin_turn(lk);
+    if (!ctx) {
+        return;
+    }
+    ctx->question = lookup.question;
+    ctx->untold.push_back(lookup);
+    EB_LOGI(kTag, "announcing interrupted lookup response=%s", ctx->response_id.c_str());
+    try {
+        turn_thread_ = std::thread(&Session::announce_main, this, ctx, std::move(lookup));
+    } catch (const std::system_error & e) {
+        EB_LOGE(kTag, "announce thread not started response=%s: %s", ctx->response_id.c_str(), e.what());
+        send_terminal_locked(ctx, response_done_event(ctx->response_id, ctx->gen, "failed", "llm_error"));
+        finish_response_locked(ctx);
     }
 }
 
@@ -1020,6 +1115,7 @@ void Session::on_response_cancel(const Json & ev) {
         discard_speculative_locked(true);
         vad_.reset();
         barge_in_ctx_.reset();
+        lookups_.clear();
     }
 }
 
@@ -1059,6 +1155,9 @@ std::shared_ptr<Session::ResponseCtx> Session::new_response_locked() {
 }
 
 void Session::start_turn_thread_locked(const std::shared_ptr<ResponseCtx> & ctx, std::string text) {
+    if (!ctx->greeting) {
+        ctx->question = text;
+    }
     try {
         if (ctx->greeting) {
             turn_thread_ = std::thread(&Session::greeting_main, this, ctx, std::move(text));
@@ -1100,6 +1199,9 @@ std::shared_ptr<Session::ResponseCtx> Session::cancel_active_locked(bool send_ca
     active_.reset();
     old->cancel.store(true);  // also ends a Preempt::generate of this response at its next llama call
     pacer_->abort(old->gen);
+    if (std::string_view(reason) == "barge_in") {
+        keep_lookups_locked(*old);  // the user talks over the answer: stop speaking, not looking things up
+    }
     if (tool_wait_.ctx == old) {
         close_tool_wait_locked();
     }
@@ -1163,8 +1265,14 @@ void Session::submit_locked(const std::shared_ptr<ResponseCtx> & ctx, std::vecto
     if (chunks.empty() || closed_ || !gw_.tts || !gw_.slot.is_holder(this)) {
         return;
     }
+    if (spoken_[0].gen != ctx->gen) {
+        spoken_[1] = std::move(spoken_[0]);
+        spoken_[0] = SpokenAudio{};
+        spoken_[0].gen = ctx->gen;
+    }
     std::shared_ptr<const std::atomic<bool>> cancel(ctx, &ctx->cancel);
     for (std::string & c : chunks) {
+        spoken_[0].text += c;
         gw_.tts->submit(pacer_, ctx->gen, cancel, voice_, std::move(c));
     }
 }
@@ -1194,6 +1302,119 @@ Json Session::build_tool_messages_locked(const std::vector<ToolCall> & calls, co
 void Session::close_tool_wait_locked() {
     tool_wait_ = ToolWait{};
     pending_tools_.clear();
+}
+
+std::optional<Session::Lookup> Session::waiting_lookup_locked(const ResponseCtx & ctx) const {
+    Lookup l;
+    for (const ToolCall & c : tool_wait_.calls) {
+        const auto it = pending_tools_.find(c.id);
+        if (it != pending_tools_.end() && lookup_tools_.count(c.name)) {
+            l.calls.push_back(c);
+            l.results[c.id] = it->second;
+        }
+    }
+    if (l.calls.empty()) {
+        return std::nullopt;
+    }
+    l.question = ctx.question;
+    l.started = Clock::now();
+    return l;
+}
+
+bool Session::told_locked(const ResponseCtx & ctx) const {
+    const SpokenAudio & s = spoken_[0];
+    return s.gen == ctx.gen && s.first_at && *s.last_at - *s.first_at >= kToldAfter;
+}
+
+void Session::keep_lookups_locked(ResponseCtx & ctx) {
+    std::vector<Lookup> keep;
+    if (!told_locked(ctx)) {
+        keep = std::move(ctx.untold);
+        ctx.untold.clear();
+    }
+    if (tool_wait_.ctx.get() == &ctx) {
+        if (std::optional<Lookup> l = waiting_lookup_locked(ctx)) {
+            keep.push_back(std::move(*l));
+        }
+    }
+    for (Lookup & l : keep) {
+        EB_LOGI(kTag, "keeping interrupted lookup response=%s calls=%zu done=%d", ctx.response_id.c_str(),
+                l.calls.size(), l.done() ? 1 : 0);
+        lookups_.push_back(std::move(l));
+        if (lookups_.size() > kMaxLookups) {
+            lookups_.pop_front();
+        }
+    }
+}
+
+std::vector<Session::Lookup> Session::take_lookups_locked() {
+    std::vector<Lookup> out;
+    for (auto it = lookups_.begin(); it != lookups_.end();) {
+        if (it->done()) {
+            out.push_back(std::move(*it));
+            it = lookups_.erase(it);
+        } else {
+            out.push_back(*it);
+            ++it;
+        }
+    }
+    return out;
+}
+
+void Session::append_lookup_messages(const Lookup & lookup, Json & out) {
+    out.push_back(assistant_entry(std::string(), lookup.calls));
+    for (const ToolCall & c : lookup.calls) {
+        const std::optional<std::string> & r = lookup.results.at(c.id);
+        Json m = Json::object();
+        m["role"] = "tool";
+        m["tool_call_id"] = c.id;
+        m["name"] = c.name;
+        m["content"] = r ? "（用户刚才问「" + lookup.question + "」时查的，当时被打断，结果还没告诉用户）\n" + *r
+                         : "（用户刚才问「" + lookup.question +
+                               "」时查的，还在查，暂时没有结果。不要编造结果，也不要重复查询；用户问起就说还在查。）";
+        out.push_back(std::move(m));
+    }
+}
+
+void Session::append_lookup_log(const Lookup & lookup, std::string & tool_text) {
+    for (const ToolCall & c : lookup.calls) {
+        const std::optional<std::string> & r = lookup.results.at(c.id);
+        if (r && !r->empty()) {
+            tool_text += (tool_text.empty() ? "[" : "\n[") + c.name + "] " + *r;
+        }
+    }
+}
+
+std::string Session::lookup_filler(const std::vector<ToolCall> & calls, const std::string & phrase) const {
+    // the preempt phrase already said so ("我帮你查查，")
+    if (phrase.find("查") != std::string::npos || phrase.find("看") != std::string::npos) {
+        return std::string();
+    }
+    for (const ToolCall & c : calls) {
+        const auto it = lookup_tools_.find(c.name);
+        if (it != lookup_tools_.end() && !it->second.empty() && tool_names_.count(c.name)) {
+            return it->second;
+        }
+    }
+    return std::string();
+}
+
+bool Session::heard_self_locked(const std::string & text, Clock::time_point start, Clock::time_point end) const {
+    // Half-duplex clients send silence while an answer plays.  A stop phrase always counts as the user's.
+    if (!full_duplex_ || is_stop_command(text)) {
+        return false;
+    }
+    // An echo lies inside the playback, shifted by the device's loop delay.  A user who repeats the end of a
+    // question as the answer ("……还是红烧牛肉面？" "红烧牛肉面") finishes later than that.
+    auto inside = [&](const SpokenAudio & first, const SpokenAudio & last) {
+        return first.first_at && last.last_at && start >= *first.first_at - kEchoLead &&
+               end <= *last.last_at + kEchoLag;
+    };
+    const SpokenAudio & cur = spoken_[0];
+    const SpokenAudio & prev = spoken_[1];
+    return (inside(cur, cur) && is_self_echo(text, cur.text)) || (inside(prev, prev) && is_self_echo(text, prev.text)) ||
+           // one segment may hold the end of one response and the start of the next (a tool follow-up)
+           (inside(prev, cur) && is_self_echo(text, prev.text + cur.text));
 }
 
 std::string Session::asr_context() const {
@@ -1339,6 +1560,22 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
         const std::vector<MemoryRecentTurn> recent_turns =
             (gw_.memory && gw_.memory->ready()) ? gw_.memory->recent_turns() : std::vector<MemoryRecentTurn>{};
 
+        // Lookups the user interrupted earlier: finished ones are used up by this turn (its memory keeps them),
+        // running ones are only mentioned.
+        Json lookup_msgs = Json::array();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (is_current_locked(cur)) {
+                for (const Lookup & l : take_lookups_locked()) {
+                    append_lookup_messages(l, lookup_msgs);
+                    append_lookup_log(l, mem_cap.tool_text);
+                    if (l.done()) {
+                        cur->untold.push_back(l);
+                    }
+                }
+            }
+        }
+
         std::string phrase;
         if (gw_.preempt) {
             // Hop 0's phrase, without Session::mu (F24).  The deadline counts from t_completed (F36).
@@ -1468,7 +1705,7 @@ void Session::turn_main(std::shared_ptr<ResponseCtx> cur, std::string transcript
                 const std::string & p = hop == 0 ? phrase : kNoPhrase;  // F3: the phrase and its note on hop 0 only
                 hs = HopStream{
                     start_hop_chat(cur, hop, tools_allowed, transcript, recent_turns, turn_hops, p, turn_profile,
-                                   turn_recalled),
+                                   turn_recalled, lookup_msgs),
                     false};
                 if (!hs.s) {
                     if (hop == 0 && phrase_started) {
@@ -1536,7 +1773,8 @@ std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<Respons
                                                    const std::string & transcript,
                                                    const std::vector<MemoryRecentTurn> & recent_turns,
                                                    const Json & turn_hops, const std::string & phrase,
-                                                   const std::string & mem_profile, const std::string & mem_recalled) {
+                                                   const std::string & mem_profile, const std::string & mem_recalled,
+                                                   const Json & lookup_msgs) {
     std::string sys_prompt;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1560,6 +1798,9 @@ std::shared_ptr<LlmStream> Session::start_hop_chat(const std::shared_ptr<Respons
         if (!rt.assistant.empty()) {
             messages.push_back(role_message("assistant", rt.assistant));
         }
+    }
+    for (const Json & m : lookup_msgs) {
+        messages.push_back(m);
     }
     std::string cur_user = MemoryEngine::format_user_with_recalled(transcript, mem_recalled);
     bool note = false;
@@ -1613,6 +1854,14 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         const std::string spoken = extract_spoken_on_abort(submitted_chunks, st);
         if (!spoken.empty()) {
             mem_cap->spoken_assistant += spoken;
+        }
+    };
+    // The conversation history must show that a call has no result, or the model later claims one ("查到了").
+    auto log_unfinished = [&] {
+        if (mem_cap) {
+            for (const ToolCall & c : calls) {
+                mem_cap->tool_text += (mem_cap->tool_text.empty() ? "[" : "\n[") + c.name + "] （被打断，还没有结果）";
+            }
         }
     };
     // The record keeps the dedup's last state on every way out of this hop (a cancel included); the terminal
@@ -1792,6 +2041,29 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
             tts_failure(cur, hs, std::move(full), std::move(calls), tools_allowed, &dd, rec, &submitted_chunks, mem_cap);
             return HopEnd::Stop;
         }
+        // The model looks something up without a word: say so for it.  Only here, so "我查一下" is never said
+        // without a lookup behind it.
+        if (rec && !calls.empty() && py_strip(full) == phrase) {
+            const std::string filler = lookup_filler(calls, phrase);
+            if (!filler.empty()) {
+                full = phrase + filler;
+                Json d = response_event("response.output_text.delta", cur->response_id, cur->gen);
+                d["delta"] = filler;
+                if (!send_locked(std::move(d), cur.get(), false)) {
+                    lk.unlock();
+                    record_aborted_spoken();
+                    return HopEnd::Stop;
+                }
+                std::vector<std::string> chunks = chunker.push(filler);
+                for (const std::string & c : chunks) {
+                    submitted_chunks.push_back(c);
+                }
+                if (!chunks.empty() && !rec->t_submit) {
+                    rec->t_submit = Clock::now();
+                }
+                submit_locked(cur, chunks);
+            }
+        }
         std::vector<std::string> tail = chunker.flush();  // split_for_tts on the rest (session.py:1272-1274)
         if (!tail.empty() && rec && !rec->t_submit) {
             rec->t_submit = Clock::now();
@@ -1828,6 +2100,7 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
                 mem_cap->spoken_assistant += spoken;
             }
         }
+        log_unfinished();
         return HopEnd::Stop;  // Aborted (a cancel) or SendFailed (stale or closed): nothing more for this id
     }
     if (mem_cap && !cap_recorded) {
@@ -1852,6 +2125,7 @@ Session::HopEnd Session::run_hop(std::shared_ptr<ResponseCtx> & cur, HopStream &
         Json tool_msgs = Json::array();
         const ToolRound r = tool_round_locked(lk, cur, calls, &tool_msgs, mem_cap ? &mem_cap->tool_text : nullptr);
         if (r != ToolRound::Answered && r != ToolRound::NoneUsable) {
+            log_unfinished();
             return HopEnd::Stop;  // the turn's backstop records end=canceled
         }
         if (turn_hops) {
@@ -2079,6 +2353,7 @@ Session::ToolRound Session::tool_round_locked(std::unique_lock<std::mutex> & lk,
     if (tool_msgs_out) {
         *tool_msgs_out = build_tool_messages_locked(calls, kToolUnfinished);
     }
+    cur->answered = waiting_lookup_locked(*cur);
     close_tool_wait_locked();
     return ToolRound::Answered;
 }
@@ -2090,7 +2365,66 @@ std::shared_ptr<Session::ResponseCtx> Session::next_hop_locked(const std::shared
         return nullptr;
     }
     cur->llm.reset();
-    return new_response_locked();
+    std::vector<Lookup> untold;
+    if (!told_locked(*cur)) {
+        untold = std::move(cur->untold);
+    }
+    if (cur->answered) {
+        untold.push_back(std::move(*cur->answered));
+    }
+    std::shared_ptr<ResponseCtx> next = new_response_locked();
+    next->question = cur->question;
+    next->untold = std::move(untold);
+    return next;
+}
+
+void Session::announce_main(std::shared_ptr<ResponseCtx> cur, Lookup lookup) {
+    HopStream hs;
+    TurnMemoryCapture mem_cap;
+    auto failed = [&](const char * what) {
+        try {
+            EB_LOGE(kTag, "announce failed response=%s: %s", cur->response_id.c_str(), what);
+            std::lock_guard<std::mutex> lk(mu_);
+            pacer_->abort(cur->gen);
+            send_terminal_locked(cur, response_done_event(cur->response_id, cur->gen, "failed", "llm_error"));
+        } catch (...) {
+        }
+    };
+    try {
+        const std::vector<MemoryRecentTurn> recent_turns =
+            (gw_.memory && gw_.memory->ready()) ? gw_.memory->recent_turns() : std::vector<MemoryRecentTurn>{};
+        Json lookup_msgs = Json::array();
+        append_lookup_messages(lookup, lookup_msgs);
+        append_lookup_log(lookup, mem_cap.tool_text);
+        const std::string request = "（系统提示，不是用户说的话：用户刚才问的「" + lookup.question +
+                                    "」查到结果了，就在上面。请主动用一两句话告诉用户，开头自然地提一下是刚才问的事。）";
+        hs = HopStream{start_hop_chat(cur, 0, false, request, recent_turns, Json::array(), kNoPhrase, {}, {},
+                                      lookup_msgs),
+                       false};
+        if (hs.s) {
+            run_hop(cur, hs, false, kNoPhrase, nullptr, false, &mem_cap, nullptr);
+        }
+    } catch (const std::exception & e) {
+        failed(e.what());
+    } catch (...) {
+        failed("unknown error");
+    }
+    // the epilogue, wrapped like turn_main's (F3)
+    try {
+        std::lock_guard<std::mutex> lk(mu_);
+        hs.abort_if_running();
+        cur->llm.reset();
+        finish_response_locked(cur);
+    } catch (...) {
+        EB_LOGE(kTag, "announce epilogue failed response=%s", cur->response_id.c_str());
+    }
+    if (gw_.memory && gw_.memory->ready() && !lookup.question.empty()) {
+        try {
+            gw_.memory->ingest_turn(lookup.question, mem_cap.spoken_assistant, mem_cap.tool_text);
+        } catch (...) {
+            EB_LOGW(kTag, "memkernel ingest_turn threw response=%s", cur->response_id.c_str());
+        }
+    }
 }
 
 void Session::greeting_main(std::shared_ptr<ResponseCtx> cur, std::string text) {

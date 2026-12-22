@@ -95,7 +95,7 @@ curl -H "Authorization: Bearer $ECHOBRIDGE_TOKEN" http://127.0.0.1:18787/voices
 All verification scripts process PCM bytes and timings only (zero audio playback):
 
 ```bash
-# Protocol black-box suite (262 tests: 241 core + 21 preempt)
+# Protocol black-box suite (276 tests: 241 core + 22 preempt + 13 lookup)
 ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbox.sh
 
 # 30-turn live LLM benchmark + 5 voice cancels

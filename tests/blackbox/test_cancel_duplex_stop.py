@@ -33,8 +33,8 @@ Deliberately not frozen (see the catalogue's ``suspected_bugs``): orphaned
 ``transcription.started`` items without a terminal event, a ``failed`` event
 for short noise during playback, whether a spoken stop over the answer also
 gets ``response.done{stopped}``, the history after a cancel during a tool wait,
-that a full-duplex segment whose ASR is rejected still kills the answer
-(``duplex-rejected-asr-loses-response``), the numbering scheme of
+whether a full-duplex segment whose ASR is rejected kills the answer
+(``duplex-rejected-asr-loses-response``: the C++ gateway keeps it), the numbering scheme of
 response/item ids, when exactly a full-duplex gateway barges in (at the end
 of the segment, or as soon as speech is confirmed: the app's own cancel then
 finds nothing active and is silent), what becomes of a half-duplex segment

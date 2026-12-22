@@ -1,0 +1,31 @@
+{"groups": {
+  "is_self_echo": [
+    {"heard": "我查一下哦。", "spoken": "我查一下哦。", "want": true},
+    {"heard": "我查一下。", "spoken": "我查一下哦。", "want": true},
+    {"heard": "怎么啦？谁。", "spoken": "怎么啦，谁惹你不开心了？我在呢，慢慢跟我说。", "want": true},
+    {"heard": "你是在念数字玩吗？一直重复 67。", "spoken": "你是在念数字玩吗？一直重复67，还挺有节奏感的～", "want": true},
+    {"heard": "你自己就爱弹吉它。", "spoken": "当然记得呀，是你呀！你自己就爱弹吉他，还弹得挺不错的呢。", "want": true},
+    {"heard": "明天天气啊。", "spoken": "明天天气呀，我查一下哦。", "want": true},
+    {"heard": "明天天气啊，我查一下。", "spoken": "明天天气呀，我查一下哦。", "want": true},
+    {"heard": "南京天气呀。", "spoken": "北京天气呀，我查一下哦。", "want": false},
+    {"heard": "你在吗？", "spoken": "你在呀，我查一下哦。", "want": false},
+    {"heard": "我查一嘛哦。", "spoken": "我查一下哦。", "want": false},
+    {"heard": "你来啦。", "spoken": "你来啦，我在呢。", "want": true},
+    {"heard": "我在。", "spoken": "你来啦，我在呢。", "want": false},
+    {"heard": "好的。", "spoken": "好的。", "want": true},
+    {"heard": "小提琴。", "spoken": "你喜欢吉他还是小提琴呀？", "want": false},
+    {"heard": "查到了吗？", "spoken": "我查一下哦。", "want": false},
+    {"heard": "嗯，以色列那边有没有什么新闻？", "spoken": "今天匈牙利这边有条大新闻：前央行行长被关押。", "want": false},
+    {"heard": "我查一下哦，不对，你先别查了。", "spoken": "我查一下哦。", "want": false},
+    {"heard": "", "spoken": "我查一下哦。", "want": false},
+    {"heard": "我查一下哦。", "spoken": "", "want": false}
+  ],
+  "lookup_tools": [
+    {"event": {}, "session": {}, "want": {}},
+    {"event": {"extension": {"lookup": {"tools": {" web_search ": " 我查一下哦。 ", "look_and_ask": "", "bad": 3, "": "x"}}}},
+     "session": {}, "want": {"look_and_ask": "", "web_search": "我查一下哦。"}},
+    {"event": {}, "session": {"extension": {"lookup": {"tools": {"get_weather": "我看看哦。"}}}},
+     "want": {"get_weather": "我看看哦。"}},
+    {"event": {"extension": {"lookup": {"tools": ["web_search"]}}}, "session": {}, "want": {}}
+  ]
+}}
