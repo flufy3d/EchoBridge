@@ -556,6 +556,9 @@ void add_routes(httplib::Server & svr, eb::GatewayContext & gw, MemoryMaintState
                 if (gw.shutting_down.load()) {
                     s->close("shutdown", 1012);
                 }
+                if (gw.ready.load() && gw.memory) {
+                    gw.memory->begin_connection();
+                }
                 s->run();
             } catch (const std::exception & e) {
                 EB_LOGE(kTag, "websocket handler failed: %s", e.what());
@@ -1128,8 +1131,8 @@ int main(int argc, char ** argv) {
 #endif
     });
 #endif
-    // §4.3.7: first ping at 20 s, a dead client is cut at 40-45 s (close 1001 "pong timeout")
-    svr.set_websocket_ping_interval(20);
+    // §4.3.7: by default the first ping is at 20 s, a dead client is cut at 40-45 s (close 1001 "pong timeout")
+    svr.set_websocket_ping_interval(gw.settings.ws_ping_interval_s);
     svr.set_websocket_max_missed_pongs(1);
     svr.set_websocket_max_message_length(16u * 1024u * 1024u);  // httplib closes larger messages with 1009
     MemoryMaintState maint;

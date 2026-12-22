@@ -424,6 +424,7 @@ async def test_text_is_forwarded_verbatim_including_markdown_urls_and_emoji(sess
     await check_protocol(session)
 
 
+@pytest.mark.slow
 async def test_reply_audio_speaks_the_reply_text(session, gateway, fake_llm):
     """response-audio-format (content): the reply's audio, played back into a
     fresh session, is transcribed as the reply text.  Catches audio of another
@@ -494,6 +495,7 @@ async def test_greeting_is_audio_only_pcm16_frames_paced_in_real_time(session, f
     assert RESPONSE_CANCELED not in session.types()
 
 
+@pytest.mark.slow
 async def test_greeting_merges_append_and_commit_per_speech_id(session, gateway, fake_llm):
     """greeting-speech-text-buffer: append + commit with one speech_id are spoken as
     one text; other speech_ids are separate buffers; a commit consumes its buffer;
@@ -625,6 +627,7 @@ async def test_repeated_text_is_spoken_again_promptly(session):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 async def test_first_clause_is_spoken_before_the_reply_finishes(session, fake_llm):
     """tts-chunking-first: audio starts at the first clause boundary instead of
     waiting for the rest of the LLM stream.  The clause (12 characters before
@@ -645,6 +648,7 @@ async def test_first_clause_is_spoken_before_the_reply_finishes(session, fake_ll
     await check_protocol(session)
 
 
+@pytest.mark.slow
 async def test_long_unpunctuated_text_is_not_held_until_the_reply_finishes(session, fake_llm):
     """tts-chunking-first: a long run without punctuation (84 characters, some
     15 s of speech) is spoken while the stream is still open, whatever the
@@ -668,6 +672,7 @@ async def test_long_unpunctuated_text_is_not_held_until_the_reply_finishes(sessi
     await check_protocol(session)
 
 
+@pytest.mark.slow
 async def test_each_sentence_is_spoken_while_the_reply_is_still_streaming(session, fake_llm):
     """tts-chunking-subsequent: a later sentence is spoken as soon as it is
     complete, not at the end of the stream."""

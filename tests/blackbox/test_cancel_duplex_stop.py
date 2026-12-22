@@ -756,6 +756,7 @@ async def test_session_close_mid_response_sends_no_canceled(session, fake_llm):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 async def test_half_duplex_ignores_speech_during_response(session, fake_llm):
     """duplex-half-drops-audio (the dropped audio stays dropped: it is not
     put in front of the next utterance)"""
@@ -776,6 +777,7 @@ async def test_half_duplex_ignores_speech_during_response(session, fake_llm):
     await check_invariants(session)
 
 
+@pytest.mark.slow
 async def test_half_duplex_open_segment_does_not_interrupt_response(session, fake_llm):
     """duplex-boundary-orphans-item (frozen part: a segment that is open when
     a response begins does not interrupt or cancel the response and gets at
@@ -850,6 +852,7 @@ async def test_half_duplex_app_cancel_then_speech_is_normal_turn(session, fake_l
     await check_invariants(session)
 
 
+@pytest.mark.slow
 async def test_tap_cancel_while_idle_abandons_open_utterance(session, fake_llm):
     """cancel-reason-tap (idle: the in-progress utterance never becomes a turn
     and the next one is a clean turn of its own; whether the orphaned item
@@ -878,6 +881,7 @@ async def test_tap_cancel_while_idle_abandons_open_utterance(session, fake_llm):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 async def test_full_duplex_voice_barge_in_cancels_and_starts_new_turn(ws, fake_llm):
     """duplex-full-gateway-barge-in, duplex-full-no-started,
     cancel-response-id-numbering (new id after a cancel)"""
@@ -919,6 +923,7 @@ async def test_full_duplex_voice_barge_in_cancels_and_starts_new_turn(ws, fake_l
     await check_invariants(ws)
 
 
+@pytest.mark.slow
 async def test_full_duplex_short_noise_does_not_interrupt_answer(ws, fake_llm):
     """duplex-full-short-noise, duplex-full-no-started (frozen part: the answer
     continues; a ``failed`` for the noise is tolerated, not required)"""
@@ -940,6 +945,7 @@ async def test_full_duplex_short_noise_does_not_interrupt_answer(ws, fake_llm):
     await check_invariants(ws)
 
 
+@pytest.mark.slow
 async def test_full_duplex_speech_outlasting_answer_becomes_normal_turn(ws, fake_llm):
     """duplex-segment-spans-response-end, duplex-full-no-started (frozen part:
     no started while the answer plays, one transcript, one new answer; the
@@ -1025,6 +1031,7 @@ async def test_full_duplex_app_barge_in_cancel_keeps_open_segment(ws, fake_llm, 
 
 
 @pytest.mark.parametrize("reason", ["client", "tap"])
+@pytest.mark.slow
 async def test_full_duplex_other_cancel_reasons_drop_open_segment(ws, fake_llm, reason):
     """cancel-reason-client-resets, cancel-reason-tap (active; if the gateway
     already barged in on the speech, the app's cancel finds nothing active,

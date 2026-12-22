@@ -168,6 +168,7 @@ async def test_greeting_echo_is_not_a_user_turn(ws, fake_llm):
     assert not fake_llm.chat_requests()
 
 
+@pytest.mark.slow
 async def test_repeating_the_question_afterwards_is_a_user_turn(ws, fake_llm):
     """Same words as the answer, but spoken after it: that is the user."""
     await open_session(ws)
@@ -245,6 +246,7 @@ async def test_interrupted_lookup_is_told_when_nobody_speaks(ws, fake_llm):
     assert_tool_chain_valid(reqs[2].messages)
 
 
+@pytest.mark.slow
 async def test_result_during_the_next_question_goes_into_that_turn(ws, fake_llm):
     await open_session(ws)
     mic = Loopback(ws)
@@ -266,6 +268,7 @@ async def test_result_during_the_next_question_goes_into_that_turn(ws, fake_llm)
     assert_tool_chain_valid(reqs[2].messages)
 
 
+@pytest.mark.slow
 async def test_result_interrupted_before_it_was_told_goes_into_the_next_turn(ws, fake_llm):
     """The result has arrived, but the user speaks up before the answer does."""
     await open_session(ws)
@@ -292,6 +295,7 @@ async def test_result_interrupted_before_it_was_told_goes_into_the_next_turn(ws,
 
 
 @pytest.mark.parametrize("how", ["tap", "stop_phrase", "not_a_lookup"])
+@pytest.mark.slow
 async def test_abandoned_lookup_is_not_told(ws, fake_llm, how):
     await open_session(ws, lookup={} if how == "not_a_lookup" else LOOKUP)
     mic = Loopback(ws)
@@ -301,10 +305,17 @@ async def test_abandoned_lookup_is_not_told(ws, fake_llm, how):
         if how == "tap":
             await ws.send({"type": "response.cancel", "reason": "tap"})
         elif how == "stop_phrase":
-            m = ws.index()
             await asyncio.sleep(1.0)
-            await mic.say("stop_suffix")  # stop_tingyixia.wav sits near the VAD threshold
-            await ws.wait_for("response.done", after=m, timeout=30, where=lambda d: d.get("status") == "stopped")
+            for _ in range(4):
+                # The stop fixtures sit near the VAD threshold: say it until it is heard, and wait each
+                # time, as one utterance may come out as several segments.
+                m = ws.index()
+                await mic.say("stop_suffix")
+                await ws.quiet(2.5)
+                stopped = [e for e in of(ws, m, "response.done") if e.data.get("status") == "stopped"]
+                if stopped:
+                    break
+            assert stopped
         m = ws.index()
         await send_results(ws, [tool_item("call_search", NEWS)])
         await ws.quiet(3.0)

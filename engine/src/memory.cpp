@@ -307,7 +307,7 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
     const auto t0 = Clock::now();
     std::lock_guard<std::mutex> lk(mu_);
 
-    store_path_ = s.memkernel_store_path;
+    store_path_ = s.memkernel_ephemeral ? std::string() : s.memkernel_store_path;
     audit_path_ = s.memkernel_audit_path;
     embed_path_ = s.memkernel_embed_gguf;
     rerank_path_ = s.memkernel_rerank_gguf;
@@ -335,7 +335,9 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
         return fail("rerank GGUF not found: " + rerank_path_);
     }
 
-    ensure_parent_dir(store_path_);
+    if (!store_path_.empty()) {
+        ensure_parent_dir(store_path_);
+    }
     ensure_parent_dir(audit_path_);
 
     // Store config aligned with MemKernel configs/voice_k32.json
@@ -446,6 +448,16 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
             cached_pressure_.store(0.0, std::memory_order_relaxed);
             EB_LOGW(kTag, "memkernel store load failed; started fresh store (%s)", err_msg.c_str());
         }
+    } else if (s.memkernel_ephemeral) {
+        store_state_ = "created";
+        epoch_ymd_ = local_date_ymd();
+        std::error_code ec;
+        empty_path_ = (std::filesystem::temp_directory_path(ec) /
+                       ("echobridge-empty-" + std::to_string(Clock::now().time_since_epoch().count()) + ".npz")).string();
+        rc = mk_session_save(sess_, empty_path_.c_str());
+        if (rc != MK_OK) {
+            return fail(std::string("cannot save the empty store: ") + mk_last_error());
+        }
     } else {
         store_state_ = "created";
         epoch_ymd_ = local_date_ymd();
@@ -472,6 +484,16 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
             MK_VERSION_STRING, load_s_, store_state_.c_str(), scfg.k_cand, scfg.k_one_hop_reserve,
             max_recalled_items_, lcfg.enforce_go_billing ? 1 : 0);
     return true;
+}
+
+void MemoryEngine::begin_connection() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!ready() || !sess_ || empty_path_.empty()) {
+        return;
+    }
+    if (mk_session_load(sess_, empty_path_.c_str()) != MK_OK) {  // also clears the live window
+        EB_LOGE(kTag, "memory reset failed: %s", mk_last_error());
+    }
 }
 
 void MemoryEngine::shutdown() {
@@ -507,7 +529,7 @@ void MemoryEngine::shutdown() {
     const auto t0 = Clock::now();
     // Flush any remaining turns held in MemKernel's live window / pending_flush_ before saving,
     // without advancing the calendar day or triggering heavy sleep consolidation.
-    if (ingest_total_.load(std::memory_order_relaxed) > 0) {
+    if (ingest_total_.load(std::memory_order_relaxed) > 0 && !store_path_.empty()) {
         mk_status_t frc = mk_session_flush(sess_, true);
         if (frc != MK_OK) {
             EB_LOGW(kTag, "mk_session_flush during shutdown reported rc=%d: %s", (int) frc, mk_last_error());
@@ -524,6 +546,9 @@ void MemoryEngine::shutdown() {
     }
     mk_session_destroy(sess_);
     sess_ = nullptr;
+    if (!empty_path_.empty()) {
+        platform_unlink(empty_path_);
+    }
 }
 
 void MemoryEngine::prefetch(const std::string & partial_text) {

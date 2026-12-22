@@ -290,8 +290,13 @@ struct Settings {
     int memkernel_save_interval_s = 300;    // MEMKERNEL_SAVE_INTERVAL_S (periodic crash-safe save; 0 = shutdown only)
     int memkernel_idle_flush_s = 60;        // MEMKERNEL_IDLE_FLUSH_S (flush live window & save after N s idle with no WS; 0 = off)
 
+    int ws_ping_interval_s = 20;            // WS_PING_INTERVAL_S: a client that misses two pings is dropped (§4.3.7)
+
     // Test only (Q3, §3.4): ECHOBRIDGE_FAULT_INJECT
     FaultInject fault_inject = FaultInject::None;
+    // Test only: ECHOBRIDGE_MEMKERNEL_EPHEMERAL.  Every connection starts with an empty memory; the store file is
+    // neither read nor written.
+    bool memkernel_ephemeral = false;
 
     // config.py Settings.asr_context: the gateway-wide ASR context (asr_text.h; "" when no hotwords)
     std::string asr_context() const { return asr_context_from_hotwords(asr_hotwords); }

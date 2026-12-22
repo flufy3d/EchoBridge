@@ -34,6 +34,7 @@ from .harness import (
     ToolCallSpec,
     Ws,
     load_pcm16k,
+    past_turn,
     response_events,
 )
 from .test_http import _parse_metrics
@@ -277,6 +278,7 @@ async def test_custom_preempt_system_prompt(preempt_gw, fake_llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_dedup_exact_and_variants(preempt_gw, fake_llm):
     """#4: exact repeat + punctuation/whitespace variants + 1-cp chunks -> dedup{hit}."""
     rest = "明天北京晴转多云。"
@@ -319,6 +321,7 @@ async def test_dedup_exact_and_variants(preempt_gw, fake_llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_dedup_miss_and_short(preempt_gw, fake_llm):
     """#5: partial repeat -> miss; prefix of core(P) -> short_drop; unrelated -> miss."""
     ws = await Ws.connect(preempt_gw)
@@ -414,8 +417,9 @@ async def test_empty_cloud_after_phrase(preempt_gw, fake_llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_llm_failure_after_phrase(preempt_gw, fake_llm):
-    """#7: 500 x3 -> failed/llm_error, deltas == P, no text.done, no history, dead_air{fail} +1, dedup{failed} +1."""
+    """#7: 500 x3 -> failed/llm_error, deltas == P, no text.done, history has assistant(P), dead_air{fail} +1, dedup{failed} +1."""
     ws = await Ws.connect(preempt_gw)
     try:
         await ws.session_create()
@@ -436,21 +440,20 @@ async def test_llm_failure_after_phrase(preempt_gw, fake_llm):
         assert delta['echobridge_preempt_dedup_total{outcome="failed"}'] == 1.0
         assert delta['echobridge_dead_air_spans_total{class="fail"}'] == 1.0
 
-        # Turn 2: no assistant entry from the failed turn (user message t1 stays)
+        # Turn 2: the failed turn left the user message and the phrase that was spoken
         def fn2(req: RecordedRequest) -> Reply:
             cap["msgs2"] = req.messages
             return Reply(text="恢复正常了。")
 
         fake_llm.respond(fn2)
         await run_voice_turn(ws, WEATHER)
-        roles = [m["role"] for m in cap["msgs2"]]
-        assert roles == ["system", "user", "user"], cap["msgs2"]
-        assert cap["msgs2"][1] == {"role": "user", "content": t1}
+        assert cap["msgs2"][1:-1] == past_turn(t1, p1), cap["msgs2"]
     finally:
         await ws.close()
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_slow_cloud_inserts_nothing(preempt_gw, fake_llm):
     """#8: slow cloud (delay = max(3.0, est_audio_s(P) + 1.5)) -> no filler, real-time, dead_air{wait_ok} +1."""
     ws = await Ws.connect(preempt_gw)
@@ -515,6 +518,7 @@ async def test_fast_cloud_has_no_dead_air(preempt_gw, fake_llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_429_then_ok_keeps_the_note(preempt_gw, fake_llm):
     """#10: 429 then OK -> identical body, llm_streams +1, any dead_air increase is wait_retried only."""
     ws = await Ws.connect(preempt_gw)
@@ -797,6 +801,7 @@ async def test_greeting_has_no_phrase(preempt_gw, fake_llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_slow_dedup_hold_is_wait(preempt_gw, fake_llm):
     """#18: slow dedup hold longer than P's audio -> no leaked delta, text.done == P + rest, dead_air{wait_ok} +1."""
     ws = await Ws.connect(preempt_gw)
@@ -1014,11 +1019,9 @@ async def test_rejected_phrase_falls_back(start_gateway, fake_llm):
 
 
 @pytest.mark.asyncio
-async def test_history_keeps_spoken_text_not_the_note(start_gateway, fake_llm):
+async def test_history_keeps_spoken_text_not_the_note(preempt_gw, start_gateway, fake_llm):
     """#3: turn-2 messages == [system, user(t1), assistant(text.done1), user(t2 + note(P2))]; system == phrase-off."""
-    gw1 = start_gateway({"ECHOBRIDGE_PREEMPT": "1"})
-    require_cpp_preempt(gw1)
-    ws = await Ws.connect(gw1)
+    ws = await Ws.connect(preempt_gw)
     try:
         await ws.session_create()
         cap: dict[str, Any] = {}

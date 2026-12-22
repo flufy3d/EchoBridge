@@ -199,6 +199,7 @@ def answered_requests(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.realtime
 async def test_endpoint_emits_started_then_completed_then_one_turn(session, fake_llm):
     """vad-endpoint-to-completed, asr-completed-language
 
@@ -273,6 +274,8 @@ async def test_first_syllable_is_not_clipped(session, fake_llm):
         await session.wait_done(after=n, timeout=TURN_TIMEOUT_S)
 
 
+@pytest.mark.realtime
+@pytest.mark.slow
 async def test_started_is_prompt_and_quiet_speech_is_detected(session, fake_llm):
     """vad-silero-start-thresholds
 
@@ -303,6 +306,8 @@ async def test_started_is_prompt_and_quiet_speech_is_detected(session, fake_llm)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.realtime
+@pytest.mark.slow
 async def test_no_partials_or_speech_events_during_long_utterance(session, fake_llm):
     """asr-no-partials, spec-asr-early, audio-append-encoding
 
@@ -396,6 +401,7 @@ async def test_bad_audio_payloads_are_ignored(session, fake_llm):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 async def test_client_commit_and_clear_do_not_end_or_drop_the_turn(session, fake_llm):
     """audio-no-client-commit
 
@@ -419,6 +425,7 @@ async def test_client_commit_and_clear_do_not_end_or_drop_the_turn(session, fake
     await session.wait_done(after=n, timeout=TURN_TIMEOUT_S)
 
 
+@pytest.mark.slow
 async def test_endpoint_is_driven_by_received_audio_not_wall_clock(session, fake_llm):
     """vad-no-wallclock
 
@@ -555,6 +562,8 @@ async def test_speech_resumed_after_a_pause_is_one_turn(session, fake_llm):
     assert users == [first, second], users
 
 
+@pytest.mark.realtime
+@pytest.mark.slow
 async def test_speech_start_warms_the_llm_connection(session, fake_llm):
     """vad-start-llm-prewarm
 

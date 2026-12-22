@@ -637,6 +637,10 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     // the rest in config.py:281-433 argument order
     s.bind = e.stripped("BIND", "127.0.0.1");
     s.port = e.integer("PORT", 18787);
+    s.ws_ping_interval_s = e.integer("WS_PING_INTERVAL_S", s.ws_ping_interval_s);
+    if (s.ws_ping_interval_s < 1) {
+        throw ConfigError("ECHOBRIDGE_WS_PING_INTERVAL_S must be >= 1");
+    }
     s.vad_endpoint_ms = e.integer("VAD_ENDPOINT_MS", 500);
     s.vad_min_speech_ms = e.integer("VAD_MIN_SPEECH_MS", 200);
     s.vad_max_speech_ms = e.integer("VAD_MAX_SPEECH_MS", 15000);
@@ -696,6 +700,7 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     s.memkernel_embed_gguf = expand_user(e.stripped("MEMKERNEL_EMBED_GGUF", s.memkernel_embed_gguf));
     s.memkernel_rerank_gguf = expand_user(e.stripped("MEMKERNEL_RERANK_GGUF", s.memkernel_rerank_gguf));
     s.memkernel_store_path = expand_user(e.stripped("MEMKERNEL_STORE_PATH", s.memkernel_store_path));
+    s.memkernel_ephemeral = e.boolean("MEMKERNEL_EPHEMERAL", false);
     s.memkernel_audit_path = expand_user(e.stripped("MEMKERNEL_AUDIT_PATH", s.memkernel_audit_path));
     s.memkernel_capacity_kb = e.integer("MEMKERNEL_CAPACITY_KB", s.memkernel_capacity_kb);
     s.memkernel_k_cand = e.integer("MEMKERNEL_K_CAND", s.memkernel_k_cand);
@@ -756,6 +761,9 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     set_log_level(parse_log_level(s.log_level));
     if (s.fault_inject != FaultInject::None) {
         EB_LOGW("config", "ECHOBRIDGE_FAULT_INJECT=%s: test-only fault injection is on", fault_inject_name(s.fault_inject));
+    }
+    if (s.memkernel_ephemeral) {
+        EB_LOGW("config", "ECHOBRIDGE_MEMKERNEL_EPHEMERAL=1: test only, conversations are not remembered");
     }
     return s;
 }

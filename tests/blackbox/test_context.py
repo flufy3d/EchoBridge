@@ -15,14 +15,17 @@ Frozen contract
   transcript exactly as ``...input_audio_transcription.completed`` reported it;
   assistant entries carry the streamed reply exactly as
   ``response.output_text.done`` reported it.
-* Tool hops are recorded as OpenAI ``assistant.tool_calls`` + ``tool`` messages.
-* The history window keeps roughly the last 60 messages (no token budget, no
-  summarization) and never starts with an orphan ``tool`` message.
-* Interrupted replies are dropped from history; failed and empty replies keep
-  the user message.  Greetings, stop phrases and client text items never reach
+* Within a turn, tool hops are OpenAI ``assistant.tool_calls`` + ``tool``
+  messages.  A finished turn leaves plain messages (``harness.past_turn``): the
+  user's words with the tool results behind them, then what the assistant said.
+* History comes from MemKernel's live window: at least the last 4 turns, in
+  order and without gaps; older ones leave it for the long-term store.
+* An interrupted reply is kept as far as it was spoken; failed and empty
+  replies keep the user message.  Greetings, stop phrases and client text items never reach
   the LLM (a speculative request the gateway aborts before it completes is
   tolerated) and never enter history.
-* Persona, history and tools belong to one WebSocket session.
+* Persona and tools belong to one WebSocket session.  Memory is shared by all
+  sessions (test_memory.py); here every connection starts with an empty one.
 
 The wording of the rules and of the neutral persona is product tuning, not
 protocol, so it is not frozen here.  What is frozen is the layout above and
@@ -52,6 +55,7 @@ from .harness import (
     assert_speech_like,
     default_session,
     load_pcm16k,
+    past_turn,
 )
 
 # ---------------------------------------------------------------------------
@@ -431,6 +435,7 @@ ACCUMULATE_REPLIES = [
 ]
 
 
+@pytest.mark.slow
 async def test_history_accumulates_across_turns(gateway, fake_llm):
     """context-accumulates, context-system-stable, context-no-injection
 
@@ -480,9 +485,9 @@ async def test_tool_hop_messages_in_next_request(gateway, fake_llm):
     A hop is recorded as {role:assistant, content:<text or null>,
     tool_calls:[{id, type:function, function:{name, arguments}}]} followed by
     one {role:tool, tool_call_id, content:<client result>} per call, in call
-    order.  ids and argument strings are the provider's, unchanged.  The chain
-    stays in history for the next user turn.  An empty client result is still
-    sent as non-empty content.
+    order.  ids and argument strings are the provider's, unchanged.  An empty
+    client result becomes a non-empty placeholder.  The next user turn sees
+    the results and everything that was said, without the chain.
     """
     instructions = "你是溟月。"
     weather_args = {"city": "北京"}
@@ -548,12 +553,17 @@ async def test_tool_hop_messages_in_next_request(gateway, fake_llm):
         # The hop-1 request is a prefix of the hop-2 one.
         assert by_hop[1].messages == hop2[:5]
 
-        # Next user turn: the whole chain + the final answer stay in history.
+        # Next user turn: the results and the text of every hop.
         start = len(fake_llm.chat_requests())
         transcript2, done2, _ = await run_turn(ws, pcm(HAOBA))
         assert done2.type == DONE and done2.data.get("status") == "completed"
         served = chat_since(fake_llm, start)[-1]
-        assert served.messages == [*hop2, assistant_msg("北京晴，上海有雨。"), user_msg(transcript2)]
+        assert served.messages == [
+            hop2[0],
+            *past_turn(transcript, "我再看看。北京晴，上海有雨。", [
+                ("get_weather", "晴，二十五度。"), ("get_time", t_t["content"]), ("get_weather", "小雨。")]),
+            user_msg(transcript2),
+        ]
     finally:
         await ws.close()
 
@@ -562,158 +572,47 @@ async def test_tool_hop_messages_in_next_request(gateway, fake_llm):
 # History window
 # ---------------------------------------------------------------------------
 
-# Hops per turn kind: n > 0 = a hop with n tool calls, 0 = the final text hop.
-WINDOW_PLANS: dict[str, list[int]] = {
-    "two_calls": [2, 0],  # u, A(2 calls), T, T, a
-    "plain": [0],  # u, a
-    "chain": [1, 1, 0],  # u, A, T, A, T, a
-    "text_call": [1, 0],  # u, A(text + call), T, a
-}
-WINDOW_CYCLE = ["two_calls", "plain", "chain", "text_call"]
-WINDOW_TURNS = 19  # ~81 history entries; tool turns slide out of the window
-WINDOW_FINAL_TEXT = "好的。"
-WINDOW_PRE_TEXT = "我查一下。"
+WINDOW_TURNS = 12
+WINDOW_KEEPS = 4  # turns that are never dropped (session config window_k)
 
 
-def _norm(m: dict[str, Any]) -> tuple:
-    calls = tuple(
-        (c.get("id"), (c.get("function") or {}).get("name"), (c.get("function") or {}).get("arguments"))
-        for c in (m.get("tool_calls") or [])
-    )
-    return (m.get("role"), m.get("content") or "", calls, m.get("tool_call_id") or "")
+@pytest.mark.slow
+async def test_history_is_a_gapless_window_of_the_last_turns(gateway, fake_llm):
+    """context-window, context-system-stable, context-no-injection
 
-
-def _assert_chain_valid(req: RecordedRequest) -> None:
-    hist = history(req)
-    assert hist, "empty history"
-    assert hist[0].get("role") != "tool", f"window starts with an orphan tool message: {hist[0]}"
-    open_ids: set[str] = set()
-    for m in hist:
-        if m.get("role") == "assistant":
-            open_ids = {c.get("id") for c in (m.get("tool_calls") or [])}
-        elif m.get("role") == "tool":
-            assert m.get("tool_call_id") in open_ids, f"tool message without its tool_calls: {m}"
-        else:
-            open_ids = set()
-
-
-async def test_history_window_caps_at_about_60_messages(gateway, fake_llm):
-    """context-window-60, context-trim-drops-leading-tool, context-system-stable, context-no-injection
-
-    A long, tool-heavy conversation (19 user turns, ~81 history entries):
-    every request is [system] + a contiguous suffix of the real conversation.
-    Up to 60 entries nothing is dropped; past that the window holds roughly
-    the last 60 (bounds 54..62 so a port that trims exactly at 60, or at turn
-    boundaries, passes), the oldest entries are gone, nothing is summarized,
-    and the window never starts with a tool message whose assistant.tool_calls
-    was trimmed away.
+    In a long conversation every first request of a turn is [system] + a
+    contiguous run of the latest turns, at least the last 4, + the user
+    message; the oldest turns leave the window in the end.
     """
     instructions = "你是溟月。"
     state = {"turn": 0}
 
-    def call_id(turn: int, hop: int, i: int) -> str:
-        return f"call_w{turn}_h{hop}_{i}"
-
     def reply(req: RecordedRequest) -> Reply:
         turn = state["turn"]
-        plan = WINDOW_PLANS[WINDOW_CYCLE[turn % len(WINDOW_CYCLE)]]
-        hop = min(hop_of(req), len(plan) - 1)
-        n = plan[hop]
-        if n == 0:
-            return Reply(text=WINDOW_FINAL_TEXT)
-        text = WINDOW_PRE_TEXT if WINDOW_CYCLE[turn % len(WINDOW_CYCLE)] == "text_call" else ""
-        calls = [
-            ToolCallSpec("get_weather" if i == 0 else "get_time", {"city": "北京"} if i == 0 else {},
-                         call_id=call_id(turn, hop, i))
-            for i in range(n)
-        ]
-        return Reply(text=text, tool_calls=calls)
-
-    def result(cid: str, name: str) -> str:
-        return f"{name}结果{cid[5:]}"
+        if turn % 2 and hop_of(req) == 0:
+            return Reply(text="", tool_calls=[ToolCallSpec("get_weather", {"city": "北京"}, call_id=f"call_w{turn}")])
+        return Reply(text=f"第{turn}句。")
 
     respond(fake_llm, reply)
-    ws, _ = await open_session(gateway, instructions=instructions, tools=[WEATHER_TOOL, TIME_TOOL])
-    full: list[tuple] = []
-    checked = 0
-    over_cap = 0
-    min_len, max_len = 10**9, 0
+    ws, _ = await open_session(gateway, instructions=instructions, tools=[WEATHER_TOOL])
+    turns: list[list[dict[str, Any]]] = []
+    kept = 0
     try:
         for turn in range(WINDOW_TURNS):
             state["turn"] = turn
-            kind = WINDOW_CYCLE[turn % len(WINDOW_CYCLE)]
-            plan = WINDOW_PLANS[kind]
             start = len(fake_llm.chat_requests())
-            transcript, done, _ = await run_turn(ws, pcm(HAOBA if turn % 2 else PHASE5), tool_result=result)
+            transcript, done, _ = await run_turn(ws, pcm(HAOBA), tool_result=lambda cid, name: f"结果{cid}")
             assert done.type == DONE and done.data.get("status") == "completed", (turn, done.data)
-
-            # Expected entries of this turn and the prefix each hop request must see.
-            base = len(full)
-            full.append(_norm(user_msg(transcript)))
-            prefix_end = [len(full)]
-            for hop, n in enumerate(plan):
-                if n == 0:
-                    full.append(_norm(assistant_msg(WINDOW_FINAL_TEXT)))
-                    break
-                text = WINDOW_PRE_TEXT if kind == "text_call" else ""
-                calls = [
-                    {"id": call_id(turn, hop, i), "type": "function",
-                     "function": {"name": "get_weather" if i == 0 else "get_time",
-                                  "arguments": json.dumps({"city": "北京"} if i == 0 else {}, ensure_ascii=False)}}
-                    for i in range(n)
-                ]
-                full.append(_norm({"role": "assistant", "content": text, "tool_calls": calls}))
-                for i in range(n):
-                    cid = call_id(turn, hop, i)
-                    full.append(_norm({"role": "tool", "tool_call_id": cid,
-                                       "content": result(cid, "get_weather" if i == 0 else "get_time")}))
-                prefix_end.append(len(full))
-            assert len(prefix_end) == len(plan)
-
-            reqs = chat_since(fake_llm, start)
-            for req in reqs:
-                assert_single_system(req, instructions)
-                _assert_chain_valid(req)
-                assert len(history(req)) <= 62, f"window too large: {len(history(req))}"
-            served: dict[int, RecordedRequest] = {}
-            for req in reqs:
-                served[hop_of(req)] = req  # the last request of each hop served it
-            assert sorted(served) == list(range(len(plan))), (turn, kind, [hop_of(r) for r in reqs])
-            for hop, req in served.items():
-                expected = full[: prefix_end[hop]]
-                got = [_norm(m) for m in history(req)]
-                assert got == expected[-len(got):], (
-                    f"turn {turn} hop {hop}: request history is not a suffix of the conversation"
-                )
-                if len(expected) <= 60:
-                    assert len(got) == len(expected), (
-                        f"turn {turn} hop {hop}: dropped history below the cap ({len(got)} < {len(expected)})"
-                    )
-                else:
-                    over_cap += 1
-                    assert 54 <= len(got) <= 62, f"turn {turn} hop {hop}: window {len(got)} outside 54..62"
-                    assert len(got) < len(expected)
-                    min_len = min(min_len, len(got))
-                    max_len = max(max_len, len(got))
-                checked += 1
-            assert len(full) == base + 1 + sum(1 + n if n else 1 for n in plan)
-        assert len(full) > 75, len(full)
-        assert over_cap >= 8, over_cap
-        # The oldest turns (their tool call ids are unique) are gone.
-        last_body = json.dumps(fake_llm.chat_requests()[-1].messages, ensure_ascii=False)
-        assert "call_w0_" not in last_body and "call_w2_" not in last_body
-        print(f"window: entries={len(full)} checked={checked} over_cap={over_cap} "
-              f"len_over_cap={min_len}..{max_len}")
+            req = chat_since(fake_llm, start)[0]
+            assert req.last_user_text() == transcript
+            got = history(req)[:-1]
+            kept = next((k for k in range(len(turns) + 1) if [m for t in turns[len(turns) - k :] for m in t] == got), -1)
+            assert kept >= min(turn, WINDOW_KEEPS), (turn, kept, json.dumps(got, ensure_ascii=False))
+            tools = [("get_weather", f"结果call_w{turn}")] if turn % 2 else []
+            turns.append(past_turn(transcript, f"第{turn}句。", tools))
+        assert kept < WINDOW_TURNS - 1, "no turn ever left the window"
     finally:
         await ws.close()
-
-
-# context-trim-not-after-final is deliberately NOT frozen.  The Python gateway
-# does not trim after the final assistant append, so a speculative request can
-# carry 62 history entries while a non-speculative one carries 60.  That
-# off-by-two is an implementation accident (a suspected bug in the catalogue);
-# the window test above only freezes the 54..62 band, the "nothing dropped up
-# to 60" rule and the suffix/no-orphan-tool invariants.
 
 
 # ---------------------------------------------------------------------------
@@ -723,12 +622,12 @@ async def test_history_window_caps_at_about_60_messages(gateway, fake_llm):
 LONG_REPLY = "好的，我给你讲一个很短的故事。从前有一只小鲸鱼，它住在很深很深的海里，每天都和小鱼们一起玩捉迷藏。"
 
 
-async def test_interrupted_reply_is_dropped_from_history(gateway, fake_llm):
-    """context-interrupted-reply-dropped
+async def test_interrupted_reply_is_kept_as_far_as_it_was_spoken(gateway, fake_llm):
+    """context-interrupted-reply-spoken
 
     A reply canceled with response.cancel while its audio still plays (after
-    every text delta was already streamed) leaves no assistant entry: the next
-    request is [system, u1, u2].  The user message of the canceled turn stays.
+    every text delta was already streamed) leaves only the beginning that was
+    spoken: the next request is [system, u1, prefix of a1 (if any), u2].
     """
     respond(fake_llm, lambda req: Reply(text=LONG_REPLY if user_count(req) == 1 else "好的。"))
     ws, _ = await open_session(gateway)
@@ -765,11 +664,11 @@ async def test_interrupted_reply_is_dropped_from_history(gateway, fake_llm):
         assert done.type == DONE
         served = chat_since(fake_llm, start)[-1]
         assert_single_system(served, NEUTRAL)
-        assert served.messages == [
-            system_msg(NEUTRAL),
-            user_msg(u1),
-            user_msg(u2),
-        ], json.dumps(served.messages[1:], ensure_ascii=False)
+        spoken = "".join(m["content"] for m in served.messages[2:-1])
+        assert served.messages == [system_msg(NEUTRAL), *past_turn(u1, spoken), user_msg(u2)], (
+            json.dumps(served.messages[1:], ensure_ascii=False)
+        )
+        assert LONG_REPLY.startswith(spoken) and spoken != LONG_REPLY, spoken
     finally:
         await ws.close()
 
@@ -917,12 +816,12 @@ async def test_greeting_stop_and_text_items_never_reach_llm(gateway, fake_llm):
 # ---------------------------------------------------------------------------
 
 
-async def test_persona_history_and_tools_are_per_session(gateway, fake_llm):
+async def test_persona_and_tools_are_per_session(gateway, fake_llm):
     """context-persona-per-session
 
     Session A (persona A, one tool) has two turns.  A new connection with
-    persona B and no tools starts from scratch: its first request is
-    [system(B), user] and declares no tools.  Both sessions get the same
+    persona B and no tools has nothing of session A's: its first request is
+    [system(B), user] (memory is empty here) and declares no tools.  Both sessions get the same
     rules text after their persona.
     """
     persona_a = "你是溟月，一只小鲸鱼。"
@@ -1111,7 +1010,7 @@ async def test_tts_failure_keeps_tool_calls_and_runs_tools(tts_down_gateway, fak
 
     TTS fails on the text that precedes a tool call: the tool still runs (the
     client gets response.function_call_arguments.done), and the next user turn
-    sends the text + tool_calls assistant entry followed by the tool result.
+    sees the text and the tool result.
     """
 
     def reply(req: RecordedRequest) -> Reply:
@@ -1128,16 +1027,8 @@ async def test_tts_failure_keeps_tool_calls_and_runs_tools(tts_down_gateway, fak
         start = len(fake_llm.chat_requests())
         u2, _, _ = await run_turn(ws, pcm(HAOBA))
         msgs = chat_since(fake_llm, start)[-1].messages
-        assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool", "user"], (
+        assert msgs[1:] == [*past_turn(u1, "我查一下。", [("get_weather", "晴。")]), user_msg(u2)], (
             json.dumps(msgs[1:], ensure_ascii=False)
         )
-        assert msgs[1] == user_msg(u1)
-        assert (msgs[2].get("content") or "").strip() == "我查一下。"
-        assert msgs[2]["tool_calls"] == [
-            {"id": "call_ctx_tts", "type": "function",
-             "function": {"name": "get_weather", "arguments": json.dumps({"city": "北京"}, ensure_ascii=False)}},
-        ]
-        assert msgs[3]["tool_call_id"] == "call_ctx_tts" and msgs[3]["content"] == "晴。"
-        assert msgs[4] == user_msg(u2)
     finally:
         await ws.close()

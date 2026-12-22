@@ -154,6 +154,17 @@ def _content_text(content: Any) -> str:
     return ""
 
 
+def past_turn(user: str, assistant: str, tools: Iterable[tuple[str, str]] = ()) -> list[dict[str, Any]]:
+    """The messages a finished turn leaves in later requests: the user's words with the tool results
+    (``(name, result)``) wrapped behind them, then everything the assistant said ("" = nothing)."""
+    log = "\n".join(f"[{name}] {result}" for name, result in tools)
+    content = f"{user}\n\n<tool_response>\n{log}\n</tool_response>" if log else user
+    out: list[dict[str, Any]] = [{"role": "user", "content": content}]
+    if assistant:
+        out.append({"role": "assistant", "content": assistant})
+    return out
+
+
 def user_turn_of(req: RecordedRequest) -> int:
     """Number of user messages in a chat request (1 for the first user turn)."""
     return sum(1 for m in req.messages if m.get("role") == "user")
@@ -843,6 +854,9 @@ def free_port() -> int:
 BB_TOKEN = "bb-token-0123456789"
 
 
+PING_INTERVAL_S = 5  # the default of 20 s would make the keep-alive tests wait for minutes
+
+
 class Gateway:
     """Start the gateway under test as a child process and wait for /readyz."""
 
@@ -886,6 +900,12 @@ class Gateway:
                 # tests; test_preempt.py overrides to 1, and ECHOBRIDGE_BB_PREEMPT=1
                 # runs the frozen suite diagnostically.
                 "ECHOBRIDGE_PREEMPT": os.environ.get("ECHOBRIDGE_BB_PREEMPT", "0"),
+                # The deployment env file names the user's real memory store: never touch it.  Memory is empty on
+                # every connection; test_memory.py turns this off and brings its own store.
+                "ECHOBRIDGE_MEMKERNEL_EPHEMERAL": "1",
+                "ECHOBRIDGE_MEMKERNEL_STORE_PATH": str(self.log_path.with_suffix(".npz")),
+                "ECHOBRIDGE_MEMKERNEL_AUDIT_PATH": str(self.log_path.with_suffix(".audit.jsonl")),
+                "ECHOBRIDGE_WS_PING_INTERVAL_S": str(PING_INTERVAL_S),
                 "ECHOBRIDGE_ENABLE_PROBE": "0",
                 "ECHOBRIDGE_LOG_LEVEL": "INFO",
                 "PYTHONUNBUFFERED": "1",
@@ -962,6 +982,10 @@ class Gateway:
         try:
             if not self.proc or self.proc.poll() is not None:
                 rc = self.proc.returncode if self.proc else None
+            elif self.ready_by == "healthz":
+                # Still loading its models, which a graceful stop waits for.
+                self.proc.kill()
+                rc = self.proc.wait(10)
             elif os.name == "nt":
                 try:
                     self.proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -1073,6 +1097,8 @@ _DEFAULT: Any = object()  # "argument not given" sentinel
 
 class Ws:
     """Record every downstream event with a monotonic timestamp."""
+
+    speed: float = 1.0  # of say(); set per test by conftest
 
     def __init__(self, conn: Any):
         self.conn = conn
@@ -1205,11 +1231,13 @@ class Ws:
         pcm: bytes,
         *,
         realtime: bool = True,
+        speed: float = 1.0,
         frame_ms: int = 20,
         times: list[float] | None = None,
     ) -> float:
         """Send PCM16 16 kHz in 20 ms frames; returns the send time of the last
-        frame.  ``times`` (if given) receives the send time of every frame."""
+        frame.  ``times`` (if given) receives the send time of every frame.
+        ``speed`` > 1 sends faster than real time."""
         step = 32 * frame_ms
         t_last = time.monotonic()
         start = time.monotonic()
@@ -1220,7 +1248,7 @@ class Ws:
             if times is not None:
                 times.append(t_last)
             if realtime:
-                target = start + (i + 1) * frame_ms / 1000
+                target = start + (i + 1) * frame_ms / 1000 / speed
                 delay = target - time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -1228,10 +1256,23 @@ class Ws:
 
     async def say(self, pcm: bytes, tail_silence_ms: int = 900, *, times: list[float] | None = None) -> float:
         """Speak an utterance followed by silence; returns the last speech-frame
-        time.  ``times`` receives the send time of every speech frame."""
-        t = await self.append_pcm(pcm, times=times)
-        await self.append_pcm(silence(tail_silence_ms))
+        time.  ``times`` receives the send time of every speech frame.  Sent at
+        ``speed`` (class attribute, see conftest's ``realtime`` marker) unless
+        an answer is in progress: the gateway's VAD counts audio, not
+        wall-clock time, but talking over an answer takes as long as it takes."""
+        speed = 1.0 if self.answering() else self.speed
+        t = await self.append_pcm(pcm, times=times, speed=speed)
+        await self.append_pcm(silence(tail_silence_ms), speed=speed)
         return t
+
+    def answering(self) -> bool:
+        """Some response has begun and not ended."""
+        for e in reversed(self.events):
+            if e.type in ("response.done", "response.canceled"):
+                return False
+            if e.type.startswith("response."):
+                return True
+        return False
 
     # -- receiving ---------------------------------------------------------
     def of_type(self, type_: str) -> list[Event]:

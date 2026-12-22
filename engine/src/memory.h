@@ -129,6 +129,10 @@ public:
     // Returns true when models and session are ready (including recovered empty store).
     bool load(const Settings & s, std::string * error = nullptr);
 
+    // MEMKERNEL_EPHEMERAL (test only): forget everything; a no-op otherwise.  WS handler thread, before the session
+    // runs.
+    void begin_connection();
+
     // Main thread on shutdown, after all WS sessions have exited.
     void shutdown();
 
@@ -216,7 +220,8 @@ private:
     bool recall_stop_ = false;
     std::thread recall_worker_;
 
-    std::string store_path_;
+    std::string store_path_;   // "" = never saved (MEMKERNEL_EPHEMERAL)
+    std::string empty_path_;   // MEMKERNEL_EPHEMERAL: a snapshot of the empty store, else ""
     std::string audit_path_;
     std::string embed_path_;
     std::string rerank_path_;

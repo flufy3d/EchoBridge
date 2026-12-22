@@ -30,6 +30,7 @@ from websockets.exceptions import InvalidStatus
 
 from .harness import (
     BB_TOKEN,
+    PING_INTERVAL_S,
     Event,
     Gateway,
     Reply,
@@ -839,14 +840,16 @@ async def test_session_create_without_session_object_is_fatal(gateway, case):
         await _abort_quietly(ws)
 
 
-async def test_no_first_frame_times_out(gateway):
+async def test_no_first_frame_times_out(start_gateway):
     """session-first-frame-timeout, session-closed-reasons
 
     A client that sends nothing gets session.closed{timeout} and close 1000
     after the first-frame deadline (10 s in the Python gateway).  The bounds
     leave room for any sane deadline: at least 2 s (enough for a slow client;
-    the app sends session.create at once) and at most 15 s.
+    the app sends session.create at once) and at most 15 s.  Any frame restarts
+    the deadline, a pong too, so this needs the real ping interval of 20 s.
     """
+    gateway = start_gateway({"ECHOBRIDGE_WS_PING_INTERVAL_S": "20"})
     t0 = time.monotonic()
     ws = await _open(gateway, headers={"X-Device-Id": "bb-silent"})
     try:
@@ -1274,10 +1277,11 @@ async def test_large_session_create_is_accepted(gateway):
         await _abort_quietly(ws)
 
 
+@pytest.mark.slow
 async def test_idle_session_with_responsive_client_stays_open(gateway):
     """transport-keepalive-ping
 
-    The server pings an idle connection (first ping within 30 s); a client
+    The server pings an idle connection (first ping within 1.5 intervals); a client
     that answers stays connected well past the dead-client cutoff, with no
     application idle timeout.
     """
@@ -1287,7 +1291,7 @@ async def test_idle_session_with_responsive_client_stays_open(gateway):
         t0 = time.monotonic()
         pings: list[float] = []
         events: list[dict[str, Any]] = []
-        while (left := 50.0 - (time.monotonic() - t0)) > 0:
+        while (left := 2.6 * PING_INTERVAL_S - (time.monotonic() - t0)) > 0:
             try:
                 frame = await raw.recv_frame(left)
             except asyncio.TimeoutError:
@@ -1300,7 +1304,7 @@ async def test_idle_session_with_responsive_client_stays_open(gateway):
                 await raw.send_frame(0xA, data)
             elif op == 0x1:
                 events.append(json.loads(data))
-        assert pings and pings[0] <= 30.0, pings
+        assert len(pings) >= 2 and pings[0] <= 1.5 * PING_INTERVAL_S, pings
         _assert_created_events(events)
 
         await raw.send_json({"type": "session.close", "event_id": "bb_close"})
@@ -1311,11 +1315,12 @@ async def test_idle_session_with_responsive_client_stays_open(gateway):
         raw.close()
 
 
+@pytest.mark.slow
 async def test_unresponsive_client_is_dropped_and_slot_released(gateway):
     """transport-keepalive-ping, slot-disconnect-release
 
     A client that stops reading (never answers pings) is pinged, then dropped,
-    and its slot released within 75 s.
+    and its slot released within 4 ping intervals.
     """
     await _wait_released(gateway, 10)
     raw = await RawWs.connect(gateway, headers={"X-Device-Id": "bb-dead"})
@@ -1325,7 +1330,7 @@ async def test_unresponsive_client_is_dropped_and_slot_released(gateway):
         await asyncio.sleep(1.0)
         await _assert_slot_held(gateway)  # the slot was free before: this client holds it
         while await _active(gateway) is not None:
-            assert time.monotonic() - t0 < 75.0, "dead client still holds the slot"
+            assert time.monotonic() - t0 < 4 * PING_INTERVAL_S, "dead client still holds the slot"
             await asyncio.sleep(1.0)
         frames = await raw.read_until(lambda f: False, 5)
         assert 0x9 in [op for op, _ in frames], "no ping before the drop"

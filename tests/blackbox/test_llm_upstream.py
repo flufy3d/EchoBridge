@@ -269,6 +269,7 @@ async def test_first_turn_chat_rides_a_connection_opened_in_advance(ws, fake_llm
     assert_rides_warm_connection(fake_llm, chats[0], "first turn")
 
 
+@pytest.mark.slow
 async def test_chat_after_upstream_drop_rides_a_rewarmed_connection(session, fake_llm):
     """vad-start-llm-prewarm (effect): while the session idled, the upstream closed
     every connection (a provider's keep-alive timeout).  The next turn's chat
@@ -290,6 +291,7 @@ async def test_chat_after_upstream_drop_rides_a_rewarmed_connection(session, fak
     assert_rides_warm_connection(fake_llm, chat, "turn after the upstream dropped its connections")
 
 
+@pytest.mark.slow
 async def test_chat_requests_ride_an_already_open_connection(session, fake_llm):
     """llm-keepalive-reuse (effect): in a conversation (turns ``TURN_GAP_S`` apart)
     the chat request of every turn goes out on an upstream connection that was

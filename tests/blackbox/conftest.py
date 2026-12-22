@@ -11,6 +11,11 @@ other env settings asks ``start_gateway(overrides)``; the pool stops the
 running gateway and starts one with those settings, and the next test that
 uses ``gateway`` gets the default one back.  Tests run strictly one after
 another: the gateway serves one session at a time.
+
+Starting a gateway takes about 9 s, so the tests on the default one run first
+and those that ask for the same other settings run next to each other.
+Utterances go out faster than real time, except where timing is the subject
+(``REALTIME_MODULES`` and tests marked ``realtime``).
 """
 
 from __future__ import annotations
@@ -22,6 +27,37 @@ import pytest
 import pytest_asyncio
 
 from .harness import EmptyASR, FailingTTS, FakeLLM, Gateway, Reply, Ws
+
+
+FAST_SPEECH = 8.0
+REALTIME_MODULES = {"test_lookup", "test_smoke"}
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "realtime: send speech at its real speed")
+    config.addinivalue_line("markers", "slow: long, or needs a gateway of its own; left out by test_blackbox.sh --quick")
+
+
+def pytest_collection_modifyitems(items):
+    def group(item) -> int:
+        names = item.fixturenames
+        if "start_gateway" not in names:
+            return 0
+        if "preempt_gw" in names:  # those that then switch to another gateway go last
+            return 2 if "start_gateway" in item.function.__code__.co_varnames else 1
+        return 3 if "failing_tts" in names else 4
+
+    items.sort(key=group)  # stable: file order within a group
+    for item in items:
+        if group(item) in (2, 4):
+            item.add_marker("slow")
+
+
+@pytest.fixture(autouse=True)
+def _speech_speed(request, monkeypatch):
+    realtime = (request.module.__name__.rpartition(".")[2] in REALTIME_MODULES
+                or request.node.get_closest_marker("realtime"))
+    monkeypatch.setattr(Ws, "speed", 1.0 if realtime else FAST_SPEECH)
 
 
 class GatewayPool:

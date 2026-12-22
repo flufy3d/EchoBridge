@@ -2,6 +2,7 @@
 # Protocol-level black-box suite (WebSocket + HTTP + fake LLM only).
 #
 #   bash scripts/test_blackbox.sh                 # whole suite (C++ echobridge-server)
+#   bash scripts/test_blackbox.sh --quick         # without the tests that are slow or restart the gateway
 #   bash scripts/test_blackbox.sh -q -rA          # pytest options only: whole suite
 #   bash scripts/test_blackbox.sh tests/blackbox/test_preempt.py -v
 #   ECHOBRIDGE_BB_CMD=/path/to/echobridge-server bash scripts/test_blackbox.sh
@@ -15,6 +16,10 @@ PYTHON="${ECHOBRIDGE_PYTHON:-$HOME/.venvs/echobridge/bin/python}"
 export ECHOBRIDGE_BB_CMD="${ECHOBRIDGE_BB_CMD:-$HOME/build/echobridge/echobridge-server}"
 cd "$ROOT"
 
+if [ "${1:-}" = "--quick" ]; then
+    shift
+    set -- -m "not slow" "$@"
+fi
 has_path=0
 for arg in "$@"; do
     case "$arg" in
