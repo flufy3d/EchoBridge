@@ -2179,12 +2179,6 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
             rec->have_stats = true;
         }
     }
-    if (mem_cap && submitted_chunks) {
-        const std::string spoken = extract_spoken_on_abort(*submitted_chunks, abort_st);
-        if (!spoken.empty()) {
-            mem_cap->spoken_assistant += spoken;
-        }
-    }
     EB_LOGW(kTag, "tts unavailable response=%s", cur->response_id.c_str());
     const double drain_s = gw_.settings.tts_failure_drain_s;
     if (hs.s && !hs.terminal && drain_s > 0) {
@@ -2225,8 +2219,15 @@ void Session::tts_failure(const std::shared_ptr<ResponseCtx> & cur, HopStream & 
         // setter of the flag, already sent response.canceled.  A ctx that is only no longer current (a
         // failed send closed the session, no cancel) still runs Python's handler below.  Phase 4: the
         // record's end stays canceled; the turn's backstop records it.
-        EB_LOGI(kTag, "tts failure of a canceled response=%s: nothing written", cur->response_id.c_str());
+        // CHG: the memory gets what was spoken, as for any interrupted reply.
+        EB_LOGI(kTag, "tts failure of a canceled response=%s", cur->response_id.c_str());
+        if (mem_cap && submitted_chunks) {
+            mem_cap->spoken_assistant += extract_spoken_on_abort(*submitted_chunks, abort_st);
+        }
         return;
+    }
+    if (mem_cap) {
+        mem_cap->spoken_assistant += full;  // the client shows the whole text (text.done), so it counts as said
     }
     if (!full.empty()) {
         Json td = response_event("response.output_text.done", cur->response_id, cur->gen);
