@@ -37,7 +37,7 @@ from typing import Any, Callable
 import httpx
 import pytest
 
-from .harness import BB_TOKEN, Gateway, Reply, Ws, load_pcm16k, read_env_file
+from .harness import BB_TOKEN, PLAIN_HTTP, Gateway, Reply, Ws, load_pcm16k, read_env_file
 
 AUTH = {"Authorization": f"Bearer {BB_TOKEN}"}
 
@@ -56,14 +56,14 @@ VOICE_KEYS = {"id", "name", "description", "default"}
 def _get(gw: Gateway, path: str, headers: dict[str, str] | None = None,
          timeout: float = 10.0) -> tuple[httpx.Response, float]:
     t0 = time.monotonic()
-    r = httpx.get(gw.base_url + path, headers=headers, timeout=timeout)
+    r = httpx.get(gw.base_url + path, headers=headers, timeout=timeout, **PLAIN_HTTP)
     return r, time.monotonic() - t0
 
 
 async def _aget(gw: Gateway, path: str, headers: dict[str, str] | None = None,
                 timeout: float = 10.0) -> tuple[httpx.Response, float]:
     """One request on a fresh connection, like ``curl`` in the deploy scripts."""
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, **PLAIN_HTTP) as client:
         t0 = time.monotonic()
         r = await client.get(gw.base_url + path, headers=headers)
         return r, time.monotonic() - t0
@@ -437,7 +437,7 @@ def test_voices_cannot_be_added_over_http(gateway):
     before = _voices(gateway)
     new_voice = {"id": "injected_voice_v1", "name": "x", "ref_audio": "/etc/passwd", "ref_text": "x"}
     for method in ("POST", "PUT"):
-        r = httpx.request(method, gateway.base_url + "/voices", headers=AUTH, json=new_voice, timeout=10)
+        r = httpx.request(method, gateway.base_url + "/voices", headers=AUTH, json=new_voice, timeout=10, **PLAIN_HTTP)
         assert 400 <= r.status_code < 500, f"{method} /voices -> {r.status_code}"
     assert _voices(gateway) == before
 

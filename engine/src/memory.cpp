@@ -356,7 +356,7 @@ bool MemoryEngine::load(const Settings & s, std::string * error) {
     mk_model_provider_t prov = mk_model_provider_default();
     prov.embed_gguf_path = embed_path_.c_str();
     prov.rerank_gguf_path = rerank_path_.c_str();
-    prov.n_gpu_layers = 999;
+    prov.n_gpu_layers = s.memkernel_gpu ? 999 : 0;
     prov.rerank_chunk_size = 8;
     prov.n_threads = 4;
     prov.flash_attn = true;

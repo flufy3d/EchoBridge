@@ -843,9 +843,8 @@ async def test_slow_dedup_hold_is_wait(preempt_gw, fake_llm):
 
 
 @pytest.mark.asyncio
-async def test_phrase_leads_text_and_audio(preempt_gw, start_gateway, fake_llm):
-    """#2: P leads text+audio, ordering, counters, F11 no-text logging rule, and LLM_SPECULATIVE=1 ignored."""
-    # Case 1: PREEMPT=1 (reuses existing preempt_gw)
+async def test_phrase_leads_text_and_audio(preempt_gw, fake_llm):
+    """#2: P leads text+audio, ordering, counters, F11 no-text logging rule."""
     ws = await Ws.connect(preempt_gw)
     try:
         await ws.session_create()
@@ -888,7 +887,74 @@ async def test_phrase_leads_text_and_audio(preempt_gw, start_gateway, fake_llm):
     finally:
         await ws.close()
 
-    # Case 2: ECHOBRIDGE_LLM_SPECULATIVE=1 is ignored -> exactly 1 chat request
+
+# First after the preempt_gw tests: the last of them leaves a PREEMPT=0 gateway, which this one starts with.
+@pytest.mark.asyncio
+async def test_metrics_phase4_series(start_gateway, fake_llm):
+    """#19: /metrics exports all 4 counter families from start under both PREEMPT=1 and PREEMPT=0."""
+    # Off case first (reuses PREEMPT=0 from test_03)
+    gw0 = start_gateway({"ECHOBRIDGE_PREEMPT": "0"})
+    rz0 = gw0.get("/readyz", timeout=3.0).json()
+    assert "preempt" not in (rz0.get("workers") or {}), rz0
+
+    r0 = gw0.get("/metrics", timeout=3.0)
+    assert r0.status_code == 200
+    if "echobridge_preempt_phrases_total" not in r0.text:
+        pytest.skip("target gateway does not export Phase 4 /metrics counters (not Phase 4 C++ engine)")
+    assert r0.text.endswith("\n")
+    for fam in (
+        "echobridge_preempt_phrases_total",
+        "echobridge_preempt_dedup_total",
+        "echobridge_dead_air_spans_total",
+        "echobridge_llm_streams_total",
+    ):
+        assert f"# TYPE {fam} counter" in r0.text
+    parsed0 = _parse_metrics(r0.text)
+    for core in CORE_SERIES:
+        assert core in parsed0, f"missing core series {core}"
+    m0 = flat_metrics(gw0)
+    for s in P4_SERIES:
+        assert s in m0, f"missing Phase 4 series {s}"
+
+    ws0 = await Ws.connect(gw0)
+    try:
+        await ws0.session_create()
+        fake_llm.respond(Reply(text="关闭抢跑的一轮测试。"))
+        _, _, end0, _, _ = await run_voice_turn(ws0, QUESTION)
+        assert end0.data.get("status") == "completed"
+        delta0 = poll_metrics_until_phrase(gw0, m0)
+        assert delta0['echobridge_preempt_phrases_total{outcome="off"}'] == 1.0
+        assert delta0["echobridge_llm_streams_total"] == 1.0
+        for o in DEDUP_OUTCOMES:
+            assert delta0[f'echobridge_preempt_dedup_total{{outcome="{o}"}}'] == 0.0
+    finally:
+        await ws0.close()
+
+    # On case: verify all 4 families start present at 0 on fresh PREEMPT=1 and are non-decreasing
+    gw1 = start_gateway({"ECHOBRIDGE_PREEMPT": "1"})
+    require_cpp_preempt(gw1)
+    r1 = gw1.get("/metrics", timeout=3.0)
+    assert r1.status_code == 200 and r1.text.endswith("\n")
+    m1_start = flat_metrics(gw1)
+    for s in P4_SERIES:
+        assert s in m1_start and m1_start[s] == 0.0, (s, m1_start.get(s))
+    ws1 = await Ws.connect(gw1)
+    try:
+        await ws1.session_create()
+        fake_llm.respond(Reply(text="开启抢跑的一轮测试。"))
+        await run_voice_turn(ws1, QUESTION)
+        d1 = poll_metrics_until_phrase(gw1, m1_start)
+        m1_after = flat_metrics(gw1)
+        for s in P4_SERIES:
+            assert m1_after[s] >= m1_start[s]
+        assert d1['echobridge_preempt_phrases_total{outcome="spoken"}'] == 1.0
+    finally:
+        await ws1.close()
+
+
+@pytest.mark.asyncio
+async def test_speculative_llm_is_ignored(start_gateway, fake_llm):
+    """#2: ECHOBRIDGE_LLM_SPECULATIVE=1 is ignored -> exactly 1 chat request."""
     gw_spec = start_gateway({"ECHOBRIDGE_PREEMPT": "1", "ECHOBRIDGE_LLM_SPECULATIVE": "1"})
     ws2 = await Ws.connect(gw_spec)
     try:
@@ -1072,69 +1138,6 @@ async def test_history_keeps_spoken_text_not_the_note(preempt_gw, start_gateway,
         assert cap["sys1"] == sys0_holder["sys0"]
     finally:
         await ws0.close()
-
-
-@pytest.mark.asyncio
-async def test_metrics_phase4_series(start_gateway, fake_llm):
-    """#19: /metrics exports all 4 counter families from start under both PREEMPT=1 and PREEMPT=0."""
-    # Off case first (reuses PREEMPT=0 from test_03)
-    gw0 = start_gateway({"ECHOBRIDGE_PREEMPT": "0"})
-    rz0 = gw0.get("/readyz", timeout=3.0).json()
-    assert "preempt" not in (rz0.get("workers") or {}), rz0
-
-    r0 = gw0.get("/metrics", timeout=3.0)
-    assert r0.status_code == 200
-    if "echobridge_preempt_phrases_total" not in r0.text:
-        pytest.skip("target gateway does not export Phase 4 /metrics counters (not Phase 4 C++ engine)")
-    assert r0.text.endswith("\n")
-    for fam in (
-        "echobridge_preempt_phrases_total",
-        "echobridge_preempt_dedup_total",
-        "echobridge_dead_air_spans_total",
-        "echobridge_llm_streams_total",
-    ):
-        assert f"# TYPE {fam} counter" in r0.text
-    parsed0 = _parse_metrics(r0.text)
-    for core in CORE_SERIES:
-        assert core in parsed0, f"missing core series {core}"
-    m0 = flat_metrics(gw0)
-    for s in P4_SERIES:
-        assert s in m0, f"missing Phase 4 series {s}"
-
-    ws0 = await Ws.connect(gw0)
-    try:
-        await ws0.session_create()
-        fake_llm.respond(Reply(text="关闭抢跑的一轮测试。"))
-        _, _, end0, _, _ = await run_voice_turn(ws0, QUESTION)
-        assert end0.data.get("status") == "completed"
-        delta0 = poll_metrics_until_phrase(gw0, m0)
-        assert delta0['echobridge_preempt_phrases_total{outcome="off"}'] == 1.0
-        assert delta0["echobridge_llm_streams_total"] == 1.0
-        for o in DEDUP_OUTCOMES:
-            assert delta0[f'echobridge_preempt_dedup_total{{outcome="{o}"}}'] == 0.0
-    finally:
-        await ws0.close()
-
-    # On case: verify all 4 families start present at 0 on fresh PREEMPT=1 and are non-decreasing
-    gw1 = start_gateway({"ECHOBRIDGE_PREEMPT": "1"})
-    require_cpp_preempt(gw1)
-    r1 = gw1.get("/metrics", timeout=3.0)
-    assert r1.status_code == 200 and r1.text.endswith("\n")
-    m1_start = flat_metrics(gw1)
-    for s in P4_SERIES:
-        assert s in m1_start and m1_start[s] == 0.0, (s, m1_start.get(s))
-    ws1 = await Ws.connect(gw1)
-    try:
-        await ws1.session_create()
-        fake_llm.respond(Reply(text="开启抢跑的一轮测试。"))
-        await run_voice_turn(ws1, QUESTION)
-        d1 = poll_metrics_until_phrase(gw1, m1_start)
-        m1_after = flat_metrics(gw1)
-        for s in P4_SERIES:
-            assert m1_after[s] >= m1_start[s]
-        assert d1['echobridge_preempt_phrases_total{outcome="spoken"}'] == 1.0
-    finally:
-        await ws1.close()
 
 
 # ===========================================================================

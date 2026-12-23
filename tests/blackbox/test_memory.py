@@ -26,7 +26,7 @@ async def one_turn(gw, fake_llm, reply: str) -> tuple[str, list]:
 
 async def test_memory_outlives_connection_and_process(start_gateway, gateway_pool, fake_llm, tmp_path):
     store = tmp_path / "memory.npz"
-    overrides = {"ECHOBRIDGE_MEMKERNEL_EPHEMERAL": "0", STORE: str(store)}
+    overrides = {"ECHOBRIDGE_MEMKERNEL_EPHEMERAL": "0", "ECHOBRIDGE_MEMKERNEL_GPU": "1", STORE: str(store)}
     gw = start_gateway(overrides)
     assert gw.get("/readyz").json()["workers"]["memkernel"]["store_state"] == "created"
     u1, first = await one_turn(gw, fake_llm, "第一句。")

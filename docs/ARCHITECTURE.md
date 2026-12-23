@@ -16,7 +16,7 @@ Client ── WSS ──▶ Tailscale Serve (tailnet-only HTTPS/WSS, optional)
           ├── Qwen3-0.6B Preempt  (Q4_K_M, CUDA prio -4, ~468 MiB, optional)
           ├── Qwen3-TTS-0.6B      (Q8_0+Q8_0, fused frame kernel + 12-frame Code2Wav,
           │                        CUDA prio -3 first / -2 continue, ~1,252 MiB)
-          ├── MemKernel v1.0.0    (Qwen3-Embedding + Qwen3-Reranker Q8_0, k=32,
+          ├── MemKernel           (Qwen3-Embedding + Qwen3-Reranker Q8_0, k=32,
           │                        CUDA prio LOW + pause/resume, ~1,702 MiB)
           └── Cloud LLM Client    (OpenAI-compatible SSE + tool calls via cpp-httplib + OpenSSL 3)
 ```
@@ -36,7 +36,7 @@ EchoBridge/
 │   ├── install.sh / uninstall.sh / status.sh / watchdog.sh / tailscale-serve.sh
 ├── docs/                      # Current documentation
 │   ├── ARCHITECTURE.md        # Engine architecture, VRAM budget, fork, build (this file)
-│   ├── MEMKERNEL.md           # MemKernel v1.0.0 long-term memory design & Phase 0–3 benchmarks
+│   ├── MEMKERNEL.md           # MemKernel long-term memory design & Phase 0–3 benchmarks
 │   ├── PROTOCOL.md            # Realtime WebSocket & HTTP API contract
 │   ├── DEPLOY.md              # Native Windows & Linux deployment & troubleshooting
 │   └── VOICES.md              # Multi-voice registry & reference audio workflow
@@ -46,7 +46,7 @@ EchoBridge/
 │   └── tools/                 # C++ benchmarks & unit test tools (not shipped in prod)
 ├── scripts/                   # Build, benchmark, GGUF conversion, voice authoring, QA
 └── tests/
-    └── blackbox/              # 278-test WebSocket/HTTP protocol black-box suite (pytest)
+    └── blackbox/              # 279-test WebSocket/HTTP protocol black-box suite (pytest)
 ```
 
 ---
@@ -65,7 +65,7 @@ EchoBridge/
 | `text.{h,cpp}`, `text_tables.inc` | `echobridge_gateway` | TTS text cleaning, sentence chunking, stop-command check, JSON frame parser, phrase deduplication |
 | `vad.{h,cpp}` | `echobridge_gateway` | Silero VAD v6.2.3 (CPU float64 from GGUF), pre-roll, onset/endpointing, speculative lead |
 | `preempt.{h,cpp}` | `echobridge_gateway` | Local Qwen3-0.6B pre-emptive short phrase generation & cancel |
-| `memory.{h,cpp}` | `echobridge_gateway` | MemKernel v1.0.0 C11 ABI wrapper (`prefetch`/`recall`/`pause`/`resume`/`ingest_turn`, crash-safe `.npz` persistence, metrics, fault isolation) |
+| `memory.{h,cpp}` | `echobridge_gateway` | MemKernel C11 ABI wrapper (`prefetch`/`recall`/`pause`/`resume`/`ingest_turn`, crash-safe `.npz` persistence, metrics, fault isolation) |
 | `llm.{h,cpp}` | `echobridge_gateway` | OpenAI-compatible HTTPS SSE client (OpenSSL 3), reasoning filter, tool-call aggregation |
 | `speech.{h,cpp}` | `echobridge_gateway` | 24 kHz 20 ms audio pacer, LRU TTS cache (with pinned greetings), generation-safe abort |
 | `session.{h,cpp}` | `echobridge_gateway` | Single-session WebSocket turn state machine, barge-in cancel, preempt-to-cloud handoff, tool hops |
@@ -89,7 +89,7 @@ All local models share one process, one `llama.cpp` build, and one CUDA context,
 | ASR | `qwen3asr-0.6b-text-q8_0.gguf` + `mmproj-q8_0.gguf` | `n_ctx=1536, n_batch=1536, n_outputs_max=97`, mtmd warmup=800 | CUDA | ~1,202 MiB |
 | Preempt | `qwen3-0.6b-q4_k_m.gguf` | `n_ctx=512, n_batch=512, n_outputs_max=1` (disable with `ECHOBRIDGE_PREEMPT=0`) | CUDA | ~468 MiB |
 | TTS | `qwen3tts-0.6b-talker-q8_0.gguf` + `mmproj-q8_0.gguf` | `n_ctx=2048, n_ubatch=128, n_outputs_max=1`, 12-frame Code2Wav sub-chunking | CUDA | ~1,252 MiB |
-| MemKernel v1.0.0 | `qwen3-embedding-0.6b-q8_0.gguf` + `qwen3-reranker-0.6b-q8_0.gguf` | `voice_k32` (`capacity_kb=128, k_cand=32, reserve=8, max_items=14, rerank_chunk=8`), Option C | CUDA | ~1,702 MiB |
+| MemKernel | `qwen3-embedding-0.6b-q8_0.gguf` + `qwen3-reranker-0.6b-q8_0.gguf` | `voice_k32` (`capacity_kb=128, k_cand=32, reserve=8, max_items=14, rerank_chunk=8`), Option C | CUDA | ~1,702 MiB |
 | **Total (whole-card `nvidia-smi.exe`)** | All models loaded + CUDA runtime + desktop overhead | — | RTX 3070 8 GiB | **~5,282–5,327 MiB** (≥ 2.6 GiB free) |
 
 ### Hardware CUDA Stream Priorities & Cooperative Pause
@@ -139,7 +139,7 @@ EchoBridge links shared libraries (`llama`, `mtmd`, `ggml`, `ggml-base`, `ggml-c
 ### Native Windows (MSVC 2022 + Ninja + CUDA 12.x + OpenSSL 3)
 
 ```powershell
-# Builds llama.cpp fork + MemKernel v1.0.0 (linked to same llama.cpp) + EchoBridge engine:
+# Builds llama.cpp fork + MemKernel (linked to same llama.cpp) + EchoBridge engine:
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
 # Incremental engine-only rebuild (skip llama.cpp fork and MemKernel):
 powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -SkipFork -SkipMemKernel -Jobs 8
@@ -167,7 +167,7 @@ cmake --build ~/build/echobridge -j$(nproc)
 ### Verification Commands
 
 ```bash
-# Protocol black-box suite (278 tests; --quick for a shorter run)
+# Protocol black-box suite (279 tests, about 10 min; --quick for a shorter run)
 ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbox.sh
 
 # 30-turn live LLM benchmark + 5 voice cancels

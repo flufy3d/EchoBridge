@@ -56,6 +56,7 @@ from typing import Any, Callable
 import pytest
 
 from .harness import (
+    MIXED_SETTINGS_2,
     Event,
     Reply,
     ToolCallSpec,
@@ -1276,10 +1277,11 @@ async def test_full_duplex_negotiation(ws, placement, value, full_duplex):
     await check_invariants(ws)
 
 
+@pytest.mark.xdist_group("mixed", last=True)
 async def test_full_duplex_forced_by_env(start_gateway):
     """ext-full-duplex-negotiation: ``ECHOBRIDGE_FULL_DUPLEX=1`` turns full
     duplex on for a client that does not advertise it."""
-    gw = start_gateway({"ECHOBRIDGE_FULL_DUPLEX": "1"})
+    gw = start_gateway(MIXED_SETTINGS_2)
     client = await Ws.connect(gw)
     try:
         await client.session_create()

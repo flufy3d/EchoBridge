@@ -277,7 +277,7 @@ struct Settings {
     std::string vad_gguf = "~/models/echobridge/silero-vad-6.2.3-f32.gguf";               // VAD_GGUF
     std::string preempt_gguf = "~/models/echobridge/qwen3-0.6b-q4_k_m.gguf";  // PREEMPT_GGUF (C++ only)
 
-    // MemKernel v1.0.0 long-term memory (hard dependency; defaults match MemKernel configs/voice_k32.json)
+    // MemKernel long-term memory (hard dependency; defaults match MemKernel configs/voice_k32.json)
     std::string memkernel_embed_gguf = "~/models/echobridge/qwen3-embedding-0.6b-q8_0.gguf";   // MEMKERNEL_EMBED_GGUF
     std::string memkernel_rerank_gguf = "~/models/echobridge/qwen3-reranker-0.6b-q8_0.gguf";   // MEMKERNEL_RERANK_GGUF
     std::string memkernel_store_path = "~/.local/share/echobridge/memory.npz";                 // MEMKERNEL_STORE_PATH
@@ -297,6 +297,9 @@ struct Settings {
     // Test only: ECHOBRIDGE_MEMKERNEL_EPHEMERAL.  Every connection starts with an empty memory; the store file is
     // neither read nor written.
     bool memkernel_ephemeral = false;
+    // Test only: ECHOBRIDGE_MEMKERNEL_GPU=0 keeps MemKernel's two models off the GPU (about 1.7 GB), so that two
+    // gateways fit on an 8 GB card and the black-box suite can run two workers.
+    bool memkernel_gpu = true;
 
     // config.py Settings.asr_context: the gateway-wide ASR context (asr_text.h; "" when no hotwords)
     std::string asr_context() const { return asr_context_from_hotwords(asr_hotwords); }

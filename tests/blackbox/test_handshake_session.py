@@ -30,7 +30,10 @@ from websockets.exceptions import InvalidStatus
 
 from .harness import (
     BB_TOKEN,
+    MIXED_SETTINGS,
+    MIXED_SETTINGS_2,
     PING_INTERVAL_S,
+    PLAIN_HTTP,
     Event,
     Gateway,
     Reply,
@@ -104,7 +107,7 @@ async def _status(gw: Gateway, **kw: Any) -> int:
 
 
 async def _http(gw: Gateway, path: str, **kw: Any) -> httpx.Response:
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with httpx.AsyncClient(timeout=10, **PLAIN_HTTP) as client:
         return await client.get(gw.base_url + path, **kw)
 
 
@@ -840,6 +843,7 @@ async def test_session_create_without_session_object_is_fatal(gateway, case):
         await _abort_quietly(ws)
 
 
+@pytest.mark.xdist_group("mixed")
 async def test_no_first_frame_times_out(start_gateway):
     """session-first-frame-timeout, session-closed-reasons
 
@@ -849,7 +853,7 @@ async def test_no_first_frame_times_out(start_gateway):
     the app sends session.create at once) and at most 15 s.  Any frame restarts
     the deadline, a pong too, so this needs the real ping interval of 20 s.
     """
-    gateway = start_gateway({"ECHOBRIDGE_WS_PING_INTERVAL_S": "20"})
+    gateway = start_gateway(MIXED_SETTINGS)
     t0 = time.monotonic()
     ws = await _open(gateway, headers={"X-Device-Id": "bb-silent"})
     try:
@@ -1348,10 +1352,11 @@ def test_skipped_ids():
 
 
 # ---------------------------------------------------------------------------
-# Shutdown (own gateway; keep last so the default gateway restarts only once)
+# Shutdown (the last test on the MIXED_SETTINGS_2 gateway)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.xdist_group("mixed", last=True)
 async def test_graceful_shutdown_closes_with_1012(start_gateway, gateway_pool):
     """transport-shutdown-1012, session-closed-reasons
 
@@ -1359,7 +1364,7 @@ async def test_graceful_shutdown_closes_with_1012(start_gateway, gateway_pool):
     nothing but an optional session.closed precedes the close, and the
     process exits on its own.
     """
-    gw = start_gateway({"ECHOBRIDGE_BB_TAG": "shutdown"})
+    gw = start_gateway(MIXED_SETTINGS_2)
     ws = await Ws.connect(gw, headers={"X-Device-Id": "bb-shutdown"})
     try:
         await _create(ws)

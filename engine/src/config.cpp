@@ -696,11 +696,12 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     s.vad_gguf = expand_user(e.stripped("VAD_GGUF", s.vad_gguf));
     s.preempt_gguf = expand_user(e.stripped("PREEMPT_GGUF", s.preempt_gguf));
 
-    // MemKernel v1.0.0 config (defaults match configs/voice_k32.json; enforce parameter invariants)
+    // MemKernel config (defaults match configs/voice_k32.json; enforce parameter invariants)
     s.memkernel_embed_gguf = expand_user(e.stripped("MEMKERNEL_EMBED_GGUF", s.memkernel_embed_gguf));
     s.memkernel_rerank_gguf = expand_user(e.stripped("MEMKERNEL_RERANK_GGUF", s.memkernel_rerank_gguf));
     s.memkernel_store_path = expand_user(e.stripped("MEMKERNEL_STORE_PATH", s.memkernel_store_path));
     s.memkernel_ephemeral = e.boolean("MEMKERNEL_EPHEMERAL", false);
+    s.memkernel_gpu = e.boolean("MEMKERNEL_GPU", true);
     s.memkernel_audit_path = expand_user(e.stripped("MEMKERNEL_AUDIT_PATH", s.memkernel_audit_path));
     s.memkernel_capacity_kb = e.integer("MEMKERNEL_CAPACITY_KB", s.memkernel_capacity_kb);
     s.memkernel_k_cand = e.integer("MEMKERNEL_K_CAND", s.memkernel_k_cand);
@@ -764,6 +765,9 @@ Settings Settings::from_env(Mode mode, const EnvLookup & env) {
     }
     if (s.memkernel_ephemeral) {
         EB_LOGW("config", "ECHOBRIDGE_MEMKERNEL_EPHEMERAL=1: test only, conversations are not remembered");
+    }
+    if (!s.memkernel_gpu) {
+        EB_LOGW("config", "ECHOBRIDGE_MEMKERNEL_GPU=0: test only, the memory models run on the CPU");
     }
     return s;
 }

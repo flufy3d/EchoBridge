@@ -31,7 +31,7 @@ from typing import Any
 
 import pytest
 
-from .harness import FakeLLM, RecordedRequest, Reply, Ws, default_session, load_pcm16k, silence
+from .harness import MIXED_SETTINGS, MIXED_SETTINGS_2, FakeLLM, RecordedRequest, Reply, Ws, default_session, load_pcm16k, silence
 
 STARTED = "conversation.item.input_audio_transcription.started"
 COMPLETED = "conversation.item.input_audio_transcription.completed"
@@ -611,8 +611,10 @@ async def test_speech_start_warms_the_llm_connection(session, fake_llm):
 
 # Gateway-wide default hotwords for the steering cases: none (only the session
 # value can steer the ASR), or a default holding 溟月 (clearing it is observable).
-NO_DEFAULT_HOTWORDS = {"ECHOBRIDGE_ASR_HOTWORDS": ""}
-DEFAULT_HOTWORDS = {"ECHOBRIDGE_ASR_HOTWORDS": "溟月|小鲸鱼"}
+NO_DEFAULT_HOTWORDS = MIXED_SETTINGS
+DEFAULT_HOTWORDS = MIXED_SETTINGS_2
+MIXED = pytest.mark.xdist_group("mixed")
+MIXED_LAST = pytest.mark.xdist_group("mixed", last=True)
 _plain_hotword: dict[str, str] = {}
 
 
@@ -634,11 +636,11 @@ async def plain_hotword_transcript(start_gateway: Any) -> str:
 @pytest.mark.parametrize(
     ("where", "extra", "expect_hotword"),
     [
-        ("event", {"hotwords": ["溟月", "小鲸鱼"]}, True),
-        ("session", {"hotwords": "溟月|小鲸鱼"}, True),
-        ("event", {"context": "专有名词：溟月、小鲸鱼"}, True),
-        ("event", {"hotwords": ""}, False),
-        ("session", {"hotwords": []}, False),
+        pytest.param("event", {"hotwords": ["溟月", "小鲸鱼"]}, True, marks=MIXED),
+        pytest.param("session", {"hotwords": "溟月|小鲸鱼"}, True, marks=MIXED),
+        pytest.param("event", {"context": "专有名词：溟月、小鲸鱼"}, True, marks=MIXED),
+        pytest.param("event", {"hotwords": ""}, False, marks=MIXED_LAST),
+        pytest.param("session", {"hotwords": []}, False, marks=MIXED_LAST),
     ],
     ids=["event-list", "session-string", "event-context", "event-empty-string", "session-empty-list"],
 )

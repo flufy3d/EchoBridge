@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from .harness import FakeLLM, RecordedRequest, Reply, ToolCallSpec, Ws, load_pcm16k
+from .harness import MIXED_SETTINGS, FakeLLM, RecordedRequest, Reply, ToolCallSpec, Ws, load_pcm16k
 
 FC = "response.function_call_arguments.done"
 ASR_DONE = "conversation.item.input_audio_transcription.completed"
@@ -67,8 +67,7 @@ TOOLS = [SET_EMOTION, GET_TIME, SET_REMINDER, ASK_EXPERT]
 # ECHOBRIDGE_TOOL_TIMEOUT_S is part of the env contract; a short value keeps the
 # timeout tests fast.  These tests, then the TTS-failure test, run last so the
 # pool restarts only twice.
-TOOL_TIMEOUT_S = 2.0
-TIMEOUT_OVERRIDES = {"ECHOBRIDGE_TOOL_TIMEOUT_S": str(TOOL_TIMEOUT_S)}
+TOOL_TIMEOUT_S = float(MIXED_SETTINGS["ECHOBRIDGE_TOOL_TIMEOUT_S"])
 
 # docs/PLAN.md §4.3 / §10: response.canceled < 300 ms after response.cancel.
 CANCEL_BOUND_S = 0.3
@@ -221,7 +220,7 @@ def assert_tool_chain_valid(messages: list[dict[str, Any]]) -> None:
 @pytest_asyncio.fixture
 async def timeout_ws(start_gateway):
     """A client of a gateway started with a short ECHOBRIDGE_TOOL_TIMEOUT_S."""
-    gw = start_gateway(TIMEOUT_OVERRIDES)
+    gw = start_gateway(MIXED_SETTINGS)
     client = await Ws.connect(gw)
     yield client
     await client.close()
@@ -804,6 +803,7 @@ async def test_cancel_naming_previous_hop_is_ignored(ws, fake_llm):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.xdist_group("mixed")
 async def test_unanswered_tool_call_is_never_executed_and_times_out(timeout_ws, fake_llm):
     """tools-no-server-execution, tools-timeout: a call nobody answers (even
     get_time) is not answered by the gateway; after ECHOBRIDGE_TOOL_TIMEOUT_S
@@ -828,6 +828,7 @@ async def test_unanswered_tool_call_is_never_executed_and_times_out(timeout_ws, 
     assert len(requests_for(fake_llm, 1)) >= 1
 
 
+@pytest.mark.xdist_group("mixed")
 async def test_tool_timeout_cancels_partial_hop_and_keeps_history_valid(timeout_ws, fake_llm):
     """tools-timeout, tools-result-format (late results ignored).
 

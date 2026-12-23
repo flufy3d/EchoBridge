@@ -5,12 +5,20 @@ itself (``ECHOBRIDGE_BB_CMD``, default: the Python gateway) against a fake
 OpenAI-compatible LLM, with the deployment env file for everything else
 (models, VAD, voices).
 
-Only one gateway process runs at a time: the C++ engine holds the models in
-its own process, so two instances would not fit on the GPU.  A test that needs
-other env settings asks ``start_gateway(overrides)``; the pool stops the
-running gateway and starts one with those settings, and the next test that
-uses ``gateway`` gets the default one back.  Tests run strictly one after
-another: the gateway serves one session at a time.
+Each pytest process runs one gateway at a time, and one test at a time: the
+gateway serves one session.  A test that needs other env settings asks
+``start_gateway(overrides)``; the pool stops the running gateway and starts one
+with those settings, and the next test that uses ``gateway`` gets the default
+one back.
+
+test_blackbox.sh runs two such processes (pytest-xdist, ``--dist loadgroup``).
+Two gateways fit on an 8 GB card only with MemKernel's models on the CPU
+(``ECHOBRIDGE_MEMKERNEL_GPU=0``) and without a second preempt model, so the tests
+that need the preempt model or the memory on the GPU share one group: a group
+never runs on two workers at once.  The engine reports ``vram_mb`` as the change
+in the whole card's use, and on Windows another gateway's memory can show up in
+it at any moment, so the test that checks it comes first and the second worker
+waits until its gateway is up.
 
 Starting a gateway takes about 9 s, so the tests on the default one run first
 and those that ask for the same other settings run next to each other.
@@ -20,7 +28,10 @@ Utterances go out faster than real time, except where timing is the subject
 
 from __future__ import annotations
 
+import os
+import tempfile
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -35,10 +46,25 @@ REALTIME_MODULES = {"test_lookup", "test_smoke"}
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "realtime: send speech at its real speed")
+    config.addinivalue_line("markers", "xdist_group(name): run on one worker, next to the others of that name")
     config.addinivalue_line("markers", "slow: long, or needs a gateway of its own; left out by test_blackbox.sh --quick")
 
 
-def pytest_collection_modifyitems(items):
+@pytest.fixture(scope="session", autouse=True)
+def _share_gpu(request):
+    if hasattr(request.config, "workerinput"):  # a pytest-xdist worker
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("ECHOBRIDGE_BB_MEMKERNEL_GPU", "0")
+            yield
+    else:
+        yield
+
+
+VRAM_TEST = "test_readyz_reports_preempt"
+_first_gateway_up: Path | None = None  # set in a parallel run that includes VRAM_TEST
+
+
+def pytest_collection_modifyitems(config, items):
     def group(item) -> int:
         names = item.fixturenames
         if "start_gateway" not in names:
@@ -47,10 +73,46 @@ def pytest_collection_modifyitems(items):
             return 2 if "start_gateway" in item.function.__code__.co_varnames else 1
         return 3 if "failing_tts" in names else 4
 
-    items.sort(key=group)  # stable: file order within a group
+    def shared(item) -> str:  # tests marked to share a gateway run next to each other
+        mark = item.get_closest_marker("xdist_group")
+        return mark.args[0] if mark else ""
+
+    def last(item) -> bool:  # ... and those that then switch to another gateway go last
+        mark = item.get_closest_marker("xdist_group")
+        return bool(mark and mark.kwargs.get("last"))
+
+    # Stable: file order within a group.
+    items.sort(key=lambda item: (group(item), shared(item), last(item)))
     for item in items:
         if group(item) in (2, 4):
             item.add_marker("slow")
+
+    if not hasattr(config, "workerinput"):
+        return
+    # Parallel run: tests on the default gateway go to whichever worker is free; those with other settings stay
+    # together, so that a worker does not restart its gateway more often than a serial run.
+    def xdist_group(item) -> str | None:
+        module = item.module.__name__.rpartition(".")[2]
+        if shared(item):
+            return shared(item)
+        if group(item) == 0:
+            return None
+        if module in ("test_preempt", "test_memory"):
+            return "big_gpu"  # see the module docstring
+        return "tts_fail" if group(item) == 3 else module
+
+    for item in items:
+        name = xdist_group(item)
+        if name and not shared(item):
+            item.add_marker(pytest.mark.xdist_group(name))
+    # The longest group first, the single tests last: they even out the end of the run.
+    order = {"big_gpu": 0, None: 2}
+    # test_memory after test_preempt, whose tests on one gateway then stay together.
+    items.sort(key=lambda item: (item.name != VRAM_TEST, order.get(xdist_group(item), 1),
+                                 "test_memory" in item.module.__name__))
+    if items and items[0].name == VRAM_TEST:
+        global _first_gateway_up
+        _first_gateway_up = Path(tempfile.gettempdir()) / f"echobridge-bb-{config.workerinput['testrunuid']}.up"
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +127,7 @@ class GatewayPool:
         self.fake_llm = fake_llm
         self.current: Gateway | None = None
         self.key: tuple | None = None
+        self.started = False
 
     def get(
         self,
@@ -83,7 +146,19 @@ class GatewayPool:
                 self.current.wait_ready("readyz", timeout or 600.0)
             return self.current
         self.close()
-        self.current = Gateway(self.fake_llm, dict(key)).start(timeout, wait=wait)
+        first_up = _first_gateway_up if not self.started else None
+        first_worker = os.environ.get("PYTEST_XDIST_WORKER") == "gw0"  # it gets the first group
+        if first_up and not first_worker:
+            deadline = time.monotonic() + 120
+            while not first_up.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            first_up.unlink(missing_ok=True)
+        self.started = True
+        try:
+            self.current = Gateway(self.fake_llm, dict(key)).start(timeout, wait=wait)
+        finally:
+            if first_up and first_worker:
+                first_up.touch()
         self.key = key
         return self.current
 

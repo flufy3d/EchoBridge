@@ -853,6 +853,25 @@ def free_port() -> int:
 
 BB_TOKEN = "bb-token-0123456789"
 
+# For every httpx call to the gateway.  It is plain HTTP on the loopback; without these, httpx loads the CA bundle
+# for each new client, which takes 0.5-0.7 s on Windows and blocks the event loop.
+PLAIN_HTTP: dict[str, Any] = {"verify": False, "trust_env": False}
+
+
+# Starting a gateway takes about 9 s, so tests that each need one setting which does not concern the others share a
+# gateway that has them all.  Mark such a test ``@pytest.mark.xdist_group("mixed")``, with ``last=True`` for the
+# second one.
+MIXED_SETTINGS = {
+    "ECHOBRIDGE_ASR_HOTWORDS": "",  # test_audio_asr: only the session can set hotwords
+    "ECHOBRIDGE_TOOL_TIMEOUT_S": "2.0",  # test_tools
+    "ECHOBRIDGE_LLM_SPECULATIVE": "0",  # test_response: one LLM request per turn
+    "ECHOBRIDGE_WS_PING_INTERVAL_S": "20",  # test_handshake_session: as deployed
+}
+MIXED_SETTINGS_2 = {
+    "ECHOBRIDGE_ASR_HOTWORDS": "溟月|小鲸鱼",  # test_audio_asr: the session clears them
+    "ECHOBRIDGE_FULL_DUPLEX": "1",  # test_cancel_duplex_stop
+}  # test_handshake_session shuts this gateway down
+
 
 PING_INTERVAL_S = 5  # the default of 20 s would make the keep-alive tests wait for minutes
 
@@ -903,6 +922,8 @@ class Gateway:
                 # The deployment env file names the user's real memory store: never touch it.  Memory is empty on
                 # every connection; test_memory.py turns this off and brings its own store.
                 "ECHOBRIDGE_MEMKERNEL_EPHEMERAL": "1",
+                # "0" in a parallel run (conftest.py), else as deployed.
+                "ECHOBRIDGE_MEMKERNEL_GPU": os.environ.get("ECHOBRIDGE_BB_MEMKERNEL_GPU", "1"),
                 "ECHOBRIDGE_MEMKERNEL_STORE_PATH": str(self.log_path.with_suffix(".npz")),
                 "ECHOBRIDGE_MEMKERNEL_AUDIT_PATH": str(self.log_path.with_suffix(".audit.jsonl")),
                 "ECHOBRIDGE_WS_PING_INTERVAL_S": str(PING_INTERVAL_S),
@@ -967,14 +988,14 @@ class Gateway:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"gateway exited with {self.proc.returncode}; log {self.log_path}")
             try:
-                r = httpx.get(f"{self.base_url}/{wait}", timeout=3)
+                r = httpx.get(f"{self.base_url}/{wait}", timeout=3, **PLAIN_HTTP)
                 last = f"{r.status_code} {r.text[:200]}"
                 if r.status_code == 200:
                     self.ready_by = wait
                     return
             except httpx.HTTPError as exc:
                 last = repr(exc)
-            time.sleep(0.5)
+            time.sleep(0.1)
         raise TimeoutError(f"gateway /{wait} not 200 in {timeout}s: {last}; log {self.log_path}")
 
     def stop(self) -> int | None:
@@ -1011,7 +1032,7 @@ class Gateway:
         return rc
 
     def get(self, path: str, **kw: Any) -> httpx.Response:
-        return httpx.get(self.base_url + path, timeout=kw.pop("timeout", 10), **kw)
+        return httpx.get(self.base_url + path, timeout=kw.pop("timeout", 10), **PLAIN_HTTP, **kw)
 
     def fault_inject(self) -> str | None:
         """The test-only fault the target reports in ``/healthz`` (the C++
