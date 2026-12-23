@@ -6,6 +6,9 @@ EchoBridge runs streaming VAD, ASR, local pre-emptive reply, cloud LLM streaming
 and streaming cloned-voice TTS inside **one native C++ process** (`echobridge-server`),
 exposing a Doubao-compatible Realtime WebSocket API on both **native Windows** and **Linux**.
 
+Long-term memory comes from [**MemKernel**](https://github.com/flufy3d/MemKernel), our open-source
+memory kernel for AI agents, running inside the same process.
+
 ---
 
 ## Architecture
@@ -51,13 +54,15 @@ and GGUF conversion utilities.
 
 ```powershell
 # 1. Build llama.cpp CUDA fork + MemKernel v1.0.0 + EchoBridge engine + stage runtime DLLs
-powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8
+#    -OpenSslRoot is the OpenSSL 3 folder that holds include\, lib\ and bin\
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -Jobs 8 -OpenSslRoot C:\path\to\openssl
 
-# 2. Run interactively with your env file
-E:\Projects\EchoBridge\build\win\echobridge-server.exe --env-file E:\EchoBridge\config\echobridge.env
+# 2. Copy config\echobridge.example.env, fill it in, then run interactively with it
+build\win\echobridge-server.exe --env-file C:\path\to\echobridge.env
 
 # 3. Install logon auto-start task & check status
-powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1 -StartNow
+powershell -ExecutionPolicy Bypass -File deploy\windows\install-startup-task.ps1 `
+  -EnvFile C:\path\to\echobridge.env -LogFile C:\path\to\server.log -StartNow
 powershell -ExecutionPolicy Bypass -File deploy\windows\status.ps1
 ```
 
@@ -106,14 +111,14 @@ python scripts/bench_gateway.py --turns 30 --voice-cancels 5 --out var/bench/e2e
 python scripts/test_cross_session_memory.py
 
 # Continuous FakeLLM soak (VRAM + RSS + latency drift + MemKernel invariants)
-python scripts/soak_1h.py --cmd E:\Projects\EchoBridge\build\win\echobridge-server.exe \
-  --env-file E:\EchoBridge\config\echobridge.env --duration-s 7200
+python scripts/soak_1h.py --cmd '.\build\win\echobridge-server.exe' \
+  --env-file /path/to/echobridge.env --duration-s 7200
 ```
 
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Engine architecture, module map, VRAM budget, CUDA stream priorities, `llama.cpp` fork, and build guide.
-- [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md) — MemKernel v1.0.0 long-term memory integration design, Phase 0–3 benchmarks, and findings.
+- [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md) — [MemKernel](https://github.com/flufy3d/MemKernel) v1.0.0 long-term memory integration design, Phase 0–3 benchmarks, and findings.
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Realtime WebSocket & HTTP API contract, turn lifecycle, and protocol invariants.
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) — Native Windows and Linux deployment, Tailscale Serve, and troubleshooting.
 - [`docs/VOICES.md`](docs/VOICES.md) — Multi-voice registry, `.voice.json` code cache, and adding new voices.
@@ -121,4 +126,8 @@ python scripts/soak_1h.py --cmd E:\Projects\EchoBridge\build\win\echobridge-serv
 
 ## 中文简介
 
-EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B、本地抢跑模型 Qwen3-0.6B 以及 **MemKernel v1.0.0 长期记忆**（Qwen3-Embedding + Qwen3-Reranker Q8_0，全进程共享单份 `llama.cpp`），整卡显存约 **5.30 GB**（余量 ≥ 2.6 GiB），ASR 结束到首音 **p50 47.0 ms**，打断延迟 **0.4 ms**，跨会话记忆实测 **8/8（100%）**，通过 2 小时 815 轮连续零故障压测与 262 项协议黑盒回归。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md)。
+EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B、本地抢跑模型 Qwen3-0.6B 以及 [**MemKernel**](https://github.com/flufy3d/MemKernel) **v1.0.0 长期记忆**（Qwen3-Embedding + Qwen3-Reranker Q8_0，全进程共享单份 `llama.cpp`），整卡显存约 **5.30 GB**（余量 ≥ 2.6 GiB），ASR 结束到首音 **p50 47.0 ms**，打断延迟 **0.4 ms**，跨会话记忆实测 **8/8（100%）**，通过 2 小时 815 轮连续零故障压测，并附 278 项协议黑盒测试。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md)。
+
+## License
+
+[MIT](LICENSE)
