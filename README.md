@@ -100,7 +100,7 @@ curl -H "Authorization: Bearer $ECHOBRIDGE_TOKEN" http://127.0.0.1:18787/voices
 All verification scripts process PCM bytes and timings only (zero audio playback):
 
 ```bash
-# Protocol black-box suite (279 tests, about 10 min with two workers); --quick runs 194 of them, without the long ones.
+# Protocol black-box suite (263 tests, about 10 min with two workers); --quick runs 186 of them, without the long ones.
 # It needs the GPU to itself, so stop the service first.  Memory is empty and unsaved in the tests.
 # On Windows run it in Git Bash; the defaults there are build\win and E:\EchoBridge\config\echobridge.env.
 ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbox.sh [--quick]
@@ -127,7 +127,7 @@ python scripts/soak_1h.py --cmd '.\build\win\echobridge-server.exe' \
 
 ## 中文简介
 
-EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B、本地抢跑模型 Qwen3-0.6B 以及 [**MemKernel**](https://github.com/flufy3d/MemKernel) **长期记忆**（Qwen3-Embedding + Qwen3-Reranker Q8_0，全进程共享单份 `llama.cpp`），整卡显存约 **5.30 GB**（余量 ≥ 2.6 GiB），ASR 结束到首音 **p50 47.0 ms**，打断延迟 **0.4 ms**，跨会话记忆实测 **8/8（100%）**，通过 2 小时 815 轮连续零故障压测，并附 279 项协议黑盒测试。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md)。
+EchoBridge 是开源、自托管的单进程 C++/CUDA 实时语音 AI 引擎，兼容豆包 Realtime WebSocket 协议，原生支持 **Windows** 与 **Linux**。单张 8 GB 消费级显卡（RTX 3070）下同进程常驻 Silero VAD、Qwen3-ASR-0.6B、Qwen3-TTS-0.6B、本地抢跑模型 Qwen3-0.6B 以及 [**MemKernel**](https://github.com/flufy3d/MemKernel) **长期记忆**（Qwen3-Embedding + Qwen3-Reranker Q8_0，全进程共享单份 `llama.cpp`），整卡显存约 **5.30 GB**（余量 ≥ 2.6 GiB），ASR 结束到首音 **p50 47.0 ms**，打断延迟 **0.4 ms**，跨会话记忆实测 **8/8（100%）**，通过 2 小时 815 轮连续零故障压测，并附 263 项协议黑盒测试。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`docs/MEMKERNEL.md`](docs/MEMKERNEL.md)。
 
 ## License
 

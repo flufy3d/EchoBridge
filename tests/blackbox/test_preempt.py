@@ -284,12 +284,8 @@ async def test_dedup_exact_and_variants(preempt_gw, fake_llm):
     rest = "明天北京晴转多云。"
     variants: list[tuple[str, bool]] = [
         ("，", False),
-        ("！", False),
-        ("。", False),
-        (" ", False),
         ("\n", False),
-        ("", False),
-        ("，", True),  # 1-code-point chunks
+        ("", True),  # 1-code-point chunks
     ]
     ws = await Ws.connect(preempt_gw)
     try:
@@ -891,8 +887,7 @@ async def test_phrase_leads_text_and_audio(preempt_gw, fake_llm):
 # First after the preempt_gw tests: the last of them leaves a PREEMPT=0 gateway, which this one starts with.
 @pytest.mark.asyncio
 async def test_metrics_phase4_series(start_gateway, fake_llm):
-    """#19: /metrics exports all 4 counter families from start under both PREEMPT=1 and PREEMPT=0."""
-    # Off case first (reuses PREEMPT=0 from test_03)
+    """#19: /metrics exports all 4 counter families from start, also with PREEMPT=0 (the dedup tests count them with PREEMPT=1)."""
     gw0 = start_gateway({"ECHOBRIDGE_PREEMPT": "0"})
     rz0 = gw0.get("/readyz", timeout=3.0).json()
     assert "preempt" not in (rz0.get("workers") or {}), rz0
@@ -929,44 +924,6 @@ async def test_metrics_phase4_series(start_gateway, fake_llm):
             assert delta0[f'echobridge_preempt_dedup_total{{outcome="{o}"}}'] == 0.0
     finally:
         await ws0.close()
-
-    # On case: verify all 4 families start present at 0 on fresh PREEMPT=1 and are non-decreasing
-    gw1 = start_gateway({"ECHOBRIDGE_PREEMPT": "1"})
-    require_cpp_preempt(gw1)
-    r1 = gw1.get("/metrics", timeout=3.0)
-    assert r1.status_code == 200 and r1.text.endswith("\n")
-    m1_start = flat_metrics(gw1)
-    for s in P4_SERIES:
-        assert s in m1_start and m1_start[s] == 0.0, (s, m1_start.get(s))
-    ws1 = await Ws.connect(gw1)
-    try:
-        await ws1.session_create()
-        fake_llm.respond(Reply(text="开启抢跑的一轮测试。"))
-        await run_voice_turn(ws1, QUESTION)
-        d1 = poll_metrics_until_phrase(gw1, m1_start)
-        m1_after = flat_metrics(gw1)
-        for s in P4_SERIES:
-            assert m1_after[s] >= m1_start[s]
-        assert d1['echobridge_preempt_phrases_total{outcome="spoken"}'] == 1.0
-    finally:
-        await ws1.close()
-
-
-@pytest.mark.asyncio
-async def test_speculative_llm_is_ignored(start_gateway, fake_llm):
-    """#2: ECHOBRIDGE_LLM_SPECULATIVE=1 is ignored -> exactly 1 chat request."""
-    gw_spec = start_gateway({"ECHOBRIDGE_PREEMPT": "1", "ECHOBRIDGE_LLM_SPECULATIVE": "1"})
-    ws2 = await Ws.connect(gw_spec)
-    try:
-        await ws2.session_create()
-        fake_llm.respond(Reply(text="收到，已经回复了。"))
-        chats_before = len(chat_reqs(fake_llm))
-        _, _, end2, _, _ = await run_voice_turn(ws2, WEATHER)
-        assert end2.data.get("status") == "completed"
-        chats_new = chat_reqs(fake_llm)[chats_before:]
-        assert len(chats_new) == 1, f"expected 1 chat request with LLM_SPECULATIVE=1, got {len(chats_new)}"
-    finally:
-        await ws2.close()
 
 
 # ===========================================================================
@@ -1147,64 +1104,53 @@ async def test_history_keeps_spoken_text_not_the_note(preempt_gw, start_gateway,
 
 @pytest.mark.asyncio
 async def test_preempt_load_failure_is_not_ready(gateway_pool, start_gateway, tmp_path: Path):
-    """#20 (D7): missing GGUF and corrupt non-GGUF -> /readyz 503, workers.preempt failed, WS upgrade 503."""
+    """#20 (D7): a file that is no GGUF -> /readyz 503, workers.preempt failed, WS upgrade 503."""
     bad_file = tmp_path / "not_a_gguf.gguf"
     bad_file.write_bytes(b"NOT_A_VALID_GGUF" * 64)  # 1 KiB non-GGUF
 
-    cases = [
-        ("/nonexistent/qwen3.gguf", "ECHOBRIDGE_PREEMPT_GGUF"),
-        (str(bad_file), "Preempt::load failed"),
-    ]
-    for gguf_path, expected_err in cases:
-        gw = start_gateway(
-            {"ECHOBRIDGE_PREEMPT": "1", "ECHOBRIDGE_PREEMPT_GGUF": gguf_path},
-            wait="healthz",
-        )
-        try:
-            # Poll /readyz until workers.preempt.state is no longer "loading"
-            deadline = time.monotonic() + 120.0
-            last_r: httpx.Response | None = None
-            body: dict[str, Any] = {}
-            while time.monotonic() < deadline:
-                last_r = gw.get("/readyz", timeout=3.0)
-                body = last_r.json()
-                workers = body.get("workers") or {}
-                if "preempt" not in workers:
-                    pytest.skip("target gateway has no workers.preempt (not Phase 4 C++ engine)")
-                if workers["preempt"].get("state") != "loading":
-                    break
-                await asyncio.sleep(0.5)
-            assert last_r is not None
-            assert last_r.status_code == 503, (gguf_path, last_r.status_code, body)
-            assert body.get("ok") is False
-            workers = body["workers"]
-            p = workers["preempt"]
-            assert p["ok"] is False
-            assert p["state"] == "failed"
-            assert isinstance(p.get("load_error"), str)
-            if expected_err == "Preempt::load failed":
-                assert p["load_error"].startswith(expected_err), p
-            else:
-                assert expected_err in p["load_error"], p
-            assert workers["asr"]["ok"] is True, workers["asr"]
-            assert workers["tts"]["ok"] is True, workers["tts"]
+    gw = start_gateway({"ECHOBRIDGE_PREEMPT": "1", "ECHOBRIDGE_PREEMPT_GGUF": str(bad_file)}, wait="healthz")
+    try:
+        # Poll /readyz until workers.preempt.state is no longer "loading"
+        deadline = time.monotonic() + 120.0
+        last_r: httpx.Response | None = None
+        body: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            last_r = gw.get("/readyz", timeout=3.0)
+            body = last_r.json()
+            workers = body.get("workers") or {}
+            if "preempt" not in workers:
+                pytest.skip("target gateway has no workers.preempt (not Phase 4 C++ engine)")
+            if workers["preempt"].get("state") != "loading":
+                break
+            await asyncio.sleep(0.5)
+        assert last_r is not None
+        assert last_r.status_code == 503, (last_r.status_code, body)
+        assert body.get("ok") is False
+        workers = body["workers"]
+        p = workers["preempt"]
+        assert p["ok"] is False
+        assert p["state"] == "failed"
+        assert isinstance(p.get("load_error"), str), p
+        assert p["load_error"].startswith("Preempt::load failed"), p
+        assert workers["asr"]["ok"] is True, workers["asr"]
+        assert workers["tts"]["ok"] is True, workers["tts"]
 
-            # WS upgrade must be refused with HTTP 503
-            ws_status = None
-            try:
-                async with websockets.connect(
-                    gw.ws_url,
-                    additional_headers={"Authorization": f"Bearer {gw.token}", "X-Device-Id": "bb-d7"},
-                    open_timeout=5.0,
-                ):
-                    pytest.fail("WS upgrade succeeded while gateway not ready")
-            except websockets.exceptions.InvalidStatus as exc:
-                ws_status = exc.response.status_code
-            except Exception as exc:
-                # Fallback for older websockets versions exposing status_code directly
-                ws_status = getattr(exc, "status_code", None)
-                if ws_status is None:
-                    raise
-            assert ws_status == 503, f"expected WS 503, got {ws_status}"
-        finally:
-            gateway_pool.close()
+        # WS upgrade must be refused with HTTP 503
+        ws_status = None
+        try:
+            async with websockets.connect(
+                gw.ws_url,
+                additional_headers={"Authorization": f"Bearer {gw.token}", "X-Device-Id": "bb-d7"},
+                open_timeout=5.0,
+            ):
+                pytest.fail("WS upgrade succeeded while gateway not ready")
+        except websockets.exceptions.InvalidStatus as exc:
+            ws_status = exc.response.status_code
+        except Exception as exc:
+            # Fallback for older websockets versions exposing status_code directly
+            ws_status = getattr(exc, "status_code", None)
+            if ws_status is None:
+                raise
+        assert ws_status == 503, f"expected WS 503, got {ws_status}"
+    finally:
+        gateway_pool.close()

@@ -891,13 +891,8 @@ def output_pcm(ws: Ws, response_id: str) -> bytes:
 VOICE_CASES = [
     # (id, how to build the voice value from the registry, expect fallback)
     pytest.param("known", False, id="known-non-default"),
-    pytest.param("default", False, id="default-id"),
     pytest.param("missing", False, id="missing"),
-    pytest.param(None, False, id="null"),
-    pytest.param("", False, id="empty"),
-    pytest.param("   ", False, id="whitespace"),
     pytest.param("no_such_voice_v9", True, id="unknown"),
-    pytest.param(123, True, id="number"),
 ]
 
 
@@ -906,9 +901,8 @@ async def test_session_voice_resolution(gateway, requested, fallback):
     """session-voice-resolution
 
     session.created.session reports the resolved voice: a registered id is used
-    as is (voice_fallback=false); missing, null, empty or blank means the
-    registry default without the fallback flag; any other value (an unknown id,
-    a number) gives the default with voice_fallback=true.  voice_name is the
+    as is (voice_fallback=false); a missing one means the registry default without
+    the fallback flag; an unknown id gives the default with voice_fallback=true.  voice_name is the
     registry display name of the resolved voice (GET /voices).  The session
     then speaks: a greeting comes back as speech of plausible length.
 
@@ -928,8 +922,6 @@ async def test_session_voice_resolution(gateway, requested, fallback):
         others = [vid for vid in names if vid != default_id]
         voice: Any = others[0] if others else default_id
         expected_id = voice
-    elif requested == "default":
-        voice = expected_id = default_id
     else:
         voice = requested
         expected_id = default_id

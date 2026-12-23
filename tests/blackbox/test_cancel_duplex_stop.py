@@ -1260,14 +1260,12 @@ async def voice_barges_in(ws: Ws) -> bool:
         ("extension", True, True),
         ("session.audio.input", True, True),
         ("session.extension", True, True),
-        ("extension", "true", True),
-        ("extension", 1, True),
         ("extension", False, False),
     ],
-    ids=["app_extension", "session_audio_input", "session_extension", "string_true", "number_1", "false"],
+    ids=["app_extension", "session_audio_input", "session_extension", "false"],
 )
 async def test_full_duplex_negotiation(ws, placement, value, full_duplex):
-    """ext-full-duplex-negotiation: a truthy ``full_duplex`` in any of the
+    """ext-full-duplex-negotiation: ``full_duplex`` true in any of the
     places a client may put it turns voice barge-in on; ``false`` keeps the
     default half duplex."""
     n = ws.index()

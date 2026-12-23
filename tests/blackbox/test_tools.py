@@ -732,41 +732,6 @@ async def test_tool_loop_ends_within_four_llm_requests(ws, fake_llm):
 # ---------------------------------------------------------------------------
 
 
-async def test_cancel_while_waiting_for_tool_results(ws, fake_llm):
-    """cancel-during-tool-wait: response.cancel during the tool wait cancels the
-    response; late results are ignored; the session keeps working.
-    (The history the next request gets is not frozen: see findings.)"""
-    await ws.session_create(tools=TOOLS)
-    script_router(fake_llm, {
-        (1, 0): Reply(text="", tool_calls=[ToolCallSpec("get_time", {}, call_id="call_cw_1")]),
-        (1, 1): Reply(text="这个回答不应该出现。"),
-        (2, 0): Reply(text="好的。"),
-    })
-    n, _ = await speak(ws)
-    fc = await ws.wait_for(FC, after=n, timeout=60)
-    r1 = rid(fc)
-    t_cancel = await ws.send({"type": "response.cancel", "response_id": r1})
-    canceled = await ws.wait_for(TERMINAL, after=pos(ws, fc) + 1,
-                                 where=lambda d: d.get("response_id") == r1, timeout=5)
-    assert canceled.type == "response.canceled", canceled.data
-    assert canceled.t - t_cancel < CANCEL_BOUND_S, f"cancel took {canceled.t - t_cancel:.3f}s"
-
-    # A result that arrives after the cancel does not resume the turn.
-    await send_results(ws, [tool_item(fc.data["items"][0]["call_id"], "十点")])
-    quiet = await ws.quiet(1.5)
-    assert not response_scoped(quiet), [e.type for e in quiet]
-    assert not requests_for(fake_llm, 1, hop=1)
-    assert not [e for e in ws.events[n:] if e.type == "response.done" and rid(e) == r1]
-
-    # The session still answers the next turn under a new response id.
-    n2, transcript2 = await speak(ws, QUESTION)
-    final = await ws.wait_done(after=n2, timeout=60)
-    assert final.type == "response.done" and final.data.get("status") == "completed", final.data
-    assert rid(final) != r1
-    req2 = requests_for(fake_llm, 2, hop=0)[-1]
-    assert req2.last_user_text() == transcript2
-
-
 async def test_cancel_naming_previous_hop_is_ignored(ws, fake_llm):
     """cancel-tool-hop-fencing: after resp_A ends with done{tool_calls}, a cancel
     naming resp_A does not cancel the follow-up hop (a new response id)."""

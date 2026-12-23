@@ -8,7 +8,7 @@
 #   ECHOBRIDGE_BB_CMD=/path/to/echobridge-server bash scripts/test_blackbox.sh
 #
 # Runs on Linux/WSL and in Git Bash on Windows.  Stop the deployed server first: the tests need the GPU to
-# themselves (two workers take up to 7.5 GB of the card, ECHOBRIDGE_BB_WORKERS=1 about 6 GB).
+# themselves (two workers take about 5.8 GB of the card, ECHOBRIDGE_BB_WORKERS=1 about 6 GB).
 #
 # Env: ECHOBRIDGE_BB_CMD (default ~/build/echobridge/echobridge-server; Windows build\win\echobridge-server.exe),
 #      ECHOBRIDGE_BB_ENV_FILE (default ~/.config/echobridge/echobridge.env; Windows E:\EchoBridge\config\...),

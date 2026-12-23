@@ -11,14 +11,13 @@ gateway serves one session.  A test that needs other env settings asks
 with those settings, and the next test that uses ``gateway`` gets the default
 one back.
 
-test_blackbox.sh runs two such processes (pytest-xdist, ``--dist loadgroup``).
-Two gateways fit on an 8 GB card only with MemKernel's models on the CPU
-(``ECHOBRIDGE_MEMKERNEL_GPU=0``) and without a second preempt model, so the tests
-that need the preempt model or the memory on the GPU share one group: a group
-never runs on two workers at once.  The engine reports ``vram_mb`` as the change
-in the whole card's use, and on Windows another gateway's memory can show up in
-it at any moment, so the test that checks it comes first and the second worker
-waits until its gateway is up.
+test_blackbox.sh runs two such processes (pytest-xdist, ``--dist loadgroup``),
+with MemKernel's models on the CPU (``ECHOBRIDGE_MEMKERNEL_GPU=0``) so that two
+gateways take about 5.8 GB of the card.  The tests that need more, for the
+preempt model or the memory on the GPU, are one group (``BIG_GPU``).  It runs
+first and alone: the other worker starts its first gateway when the group is
+done.  That also keeps ``vram_mb`` right, which the engine reports as the change
+in the whole card's use.
 
 Starting a gateway takes about 9 s, so the tests on the default one run first
 and those that ask for the same other settings run next to each other.
@@ -28,7 +27,6 @@ Utterances go out faster than real time, except where timing is the subject
 
 from __future__ import annotations
 
-import os
 import tempfile
 import time
 from pathlib import Path
@@ -60,8 +58,10 @@ def _share_gpu(request):
         yield
 
 
-VRAM_TEST = "test_readyz_reports_preempt"
-_first_gateway_up: Path | None = None  # set in a parallel run that includes VRAM_TEST
+BIG_GPU = "big_gpu"
+BIG_GPU_WAIT_S = 900.0
+_big_gpu_done: Path | None = None  # set in a parallel run that has a BIG_GPU group
+_runs_big_gpu = False  # this worker got the group
 
 
 def pytest_collection_modifyitems(config, items):
@@ -98,7 +98,7 @@ def pytest_collection_modifyitems(config, items):
         if group(item) == 0:
             return None
         if module in ("test_preempt", "test_memory"):
-            return "big_gpu"  # see the module docstring
+            return BIG_GPU
         return "tts_fail" if group(item) == 3 else module
 
     for item in items:
@@ -106,13 +106,45 @@ def pytest_collection_modifyitems(config, items):
         if name and not shared(item):
             item.add_marker(pytest.mark.xdist_group(name))
     # The longest group first, the single tests last: they even out the end of the run.
-    order = {"big_gpu": 0, None: 2}
+    order = {BIG_GPU: 0, None: 2}
     # test_memory after test_preempt, whose tests on one gateway then stay together.
-    items.sort(key=lambda item: (item.name != VRAM_TEST, order.get(xdist_group(item), 1),
-                                 "test_memory" in item.module.__name__))
-    if items and items[0].name == VRAM_TEST:
-        global _first_gateway_up
-        _first_gateway_up = Path(tempfile.gettempdir()) / f"echobridge-bb-{config.workerinput['testrunuid']}.up"
+    items.sort(key=lambda item: (order.get(xdist_group(item), 1), "test_memory" in item.module.__name__))
+    if items and xdist_group(items[0]) == BIG_GPU:
+        global _big_gpu_done
+        _big_gpu_done = Path(tempfile.gettempdir()) / f"echobridge-bb-{config.workerinput['testrunuid']}.done"
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    try:
+        return (yield)
+    finally:
+        global _runs_big_gpu
+        if _big_gpu_done and _in_big_gpu(item):
+            _runs_big_gpu = True
+            if nextitem is None or not _in_big_gpu(nextitem):
+                if GatewayPool.instance:
+                    GatewayPool.instance.close()
+                _big_gpu_done.touch()
+
+
+def _in_big_gpu(item) -> bool:
+    mark = item.get_closest_marker("xdist_group")
+    return bool(mark and mark.args[0] == BIG_GPU)
+
+
+def pytest_runtest_setup(item):
+    """Wait for the BIG_GPU group, unless this worker runs it."""
+    global _big_gpu_done
+    if not _big_gpu_done or _runs_big_gpu or _in_big_gpu(item) or "gateway_pool" not in item.fixturenames:
+        return
+    deadline = time.monotonic() + BIG_GPU_WAIT_S
+    while not _big_gpu_done.exists():
+        if time.monotonic() > deadline:
+            pytest.exit(f"the {BIG_GPU} tests are not done after {BIG_GPU_WAIT_S:.0f} s", returncode=3)
+        time.sleep(0.1)
+    _big_gpu_done.unlink(missing_ok=True)
+    _big_gpu_done = None
 
 
 @pytest.fixture(autouse=True)
@@ -123,11 +155,13 @@ def _speech_speed(request, monkeypatch):
 
 
 class GatewayPool:
+    instance: GatewayPool | None = None
+
     def __init__(self, fake_llm: FakeLLM):
+        GatewayPool.instance = self
         self.fake_llm = fake_llm
         self.current: Gateway | None = None
         self.key: tuple | None = None
-        self.started = False
 
     def get(
         self,
@@ -146,19 +180,7 @@ class GatewayPool:
                 self.current.wait_ready("readyz", timeout or 600.0)
             return self.current
         self.close()
-        first_up = _first_gateway_up if not self.started else None
-        first_worker = os.environ.get("PYTEST_XDIST_WORKER") == "gw0"  # it gets the first group
-        if first_up and not first_worker:
-            deadline = time.monotonic() + 120
-            while not first_up.exists() and time.monotonic() < deadline:
-                time.sleep(0.1)
-            first_up.unlink(missing_ok=True)
-        self.started = True
-        try:
-            self.current = Gateway(self.fake_llm, dict(key)).start(timeout, wait=wait)
-        finally:
-            if first_up and first_worker:
-                first_up.touch()
+        self.current = Gateway(self.fake_llm, dict(key)).start(timeout, wait=wait)
         self.key = key
         return self.current
 

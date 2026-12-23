@@ -46,7 +46,7 @@ EchoBridge/
 │   └── tools/                 # C++ benchmarks & unit test tools (not shipped in prod)
 ├── scripts/                   # Build, benchmark, GGUF conversion, voice authoring, QA
 └── tests/
-    └── blackbox/              # 279-test WebSocket/HTTP protocol black-box suite (pytest)
+    └── blackbox/              # 263-test WebSocket/HTTP protocol black-box suite (pytest)
 ```
 
 ---
@@ -167,7 +167,7 @@ cmake --build ~/build/echobridge -j$(nproc)
 ### Verification Commands
 
 ```bash
-# Protocol black-box suite (279 tests, about 10 min; --quick for a shorter run)
+# Protocol black-box suite (263 tests, about 10 min; --quick for a shorter run)
 ECHOBRIDGE_BB_CMD=~/build/echobridge/echobridge-server bash scripts/test_blackbox.sh
 
 # 30-turn live LLM benchmark + 5 voice cancels

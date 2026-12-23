@@ -122,6 +122,14 @@ def _voices(gw: Gateway) -> dict[str, Any]:
     return body
 
 
+def _voices_without_models(start_gateway, overrides: dict[str, str]) -> dict[str, Any]:
+    """/voices of a gateway with those settings, which is killed while it still loads its models.
+
+    It must not see the GPU: on Windows the kill can fault the NVIDIA driver (TDR), which takes down
+    the gateway of the other test worker."""
+    return _voices(start_gateway({**overrides, "CUDA_VISIBLE_DEVICES": "-1"}, wait="healthz"))
+
+
 def _check_voices_shape(body: dict[str, Any]) -> None:
     assert isinstance(body, dict)
     assert isinstance(body.get("default"), str) and body["default"]
@@ -485,8 +493,7 @@ def test_registry_file_keeps_valid_entries_in_order(start_gateway, tmp_path, ref
         expected.append(("tilde_voice_v1", "波浪", "tilde", False))
     registry = _write_json(d / "registry.json", {"default": "rel_voice_v1", "voices": entries})
 
-    gw = start_gateway({"ECHOBRIDGE_TTS_VOICE_REGISTRY": str(registry)}, wait="healthz")
-    body = _voices(gw)
+    body = _voices_without_models(start_gateway, {"ECHOBRIDGE_TTS_VOICE_REGISTRY": str(registry)})
     assert body["default"] == "rel_voice_v1"
     assert _summary(body) == expected
 
@@ -496,7 +503,7 @@ def test_registry_default_unusable_uses_configured_voice_id(start_gateway, fallb
     usable voice, ECHOBRIDGE_TTS_VOICE_ID becomes the default if it is listed."""
     overrides = {k: v for k, v in fallback_registry.items() if k.startswith("ECHOBRIDGE_")}
     overrides["ECHOBRIDGE_TTS_VOICE_ID"] = "beta_voice_v1"
-    body = _voices(start_gateway(overrides, wait="healthz"))
+    body = _voices_without_models(start_gateway, overrides)
     assert body["default"] == "beta_voice_v1"
     assert [v["id"] for v in body["voices"]] == ["alpha_voice_v1", "beta_voice_v1"]
 
@@ -508,7 +515,7 @@ def test_registry_default_unusable_adds_legacy_voice(start_gateway, fallback_reg
     the registry voices stay listed in order."""
     overrides = {k: v for k, v in fallback_registry.items() if k.startswith("ECHOBRIDGE_")}
     overrides["ECHOBRIDGE_TTS_VOICE_ID"] = "legacy_voice_v1"
-    body = _voices(start_gateway(overrides, wait="healthz"))
+    body = _voices_without_models(start_gateway, overrides)
     assert body["default"] == "legacy_voice_v1"
     ids = [v["id"] for v in body["voices"]]
     assert sorted(ids) == ["alpha_voice_v1", "beta_voice_v1", "legacy_voice_v1"]
@@ -522,7 +529,7 @@ def test_registry_default_unusable_without_legacy_uses_first(start_gateway, fall
     overrides = {k: v for k, v in fallback_registry.items() if k.startswith("ECHOBRIDGE_")}
     overrides["ECHOBRIDGE_TTS_VOICE_ID"] = "legacy_voice_v1"
     overrides["ECHOBRIDGE_TTS_REF_AUDIO"] = fallback_registry["missing_audio"]
-    body = _voices(start_gateway(overrides, wait="healthz"))
+    body = _voices_without_models(start_gateway, overrides)
     assert body["default"] == "alpha_voice_v1"
     assert [v["id"] for v in body["voices"]] == ["alpha_voice_v1", "beta_voice_v1"]
 
@@ -536,11 +543,11 @@ def test_no_registry_auto_registers_candidate_voices(start_gateway, tmp_path, re
     for i in (1, 2, 3):
         shutil.copy(ref_voice.audio, d / f"candidate_{i}.wav")
     (d / "reference.txt").write_text(ref_voice.text, encoding="utf-8")
-    body = _voices(start_gateway({
+    body = _voices_without_models(start_gateway, {
         "ECHOBRIDGE_TTS_VOICE_REGISTRY": "",
         "ECHOBRIDGE_TTS_VOICE_DIR": str(d),
         "ECHOBRIDGE_TTS_VOICE_ID": "mingyue_v1",
-    }, wait="healthz"))
+    })
     assert body["default"] == "mingyue_v1"
     assert _summary(body) == [
         ("mingyue_v1", "月月", "温暖自然，默认声线", True),
@@ -558,12 +565,12 @@ def test_bad_registry_falls_back_to_single_configured_voice(start_gateway, tmp_p
     (d / "voices.json").write_text("{ this is not json", encoding="utf-8")
     shutil.copy(ref_voice.audio, d / "legacy.wav")
     (d / "legacy.txt").write_text(ref_voice.text, encoding="utf-8")
-    body = _voices(start_gateway({
+    body = _voices_without_models(start_gateway, {
         "ECHOBRIDGE_TTS_VOICE_REGISTRY": "",
         "ECHOBRIDGE_TTS_VOICE_DIR": str(d),
         "ECHOBRIDGE_TTS_VOICE_ID": "abc_voice_v1",
         "ECHOBRIDGE_TTS_REF_AUDIO": str(d / "legacy.wav"),
         "ECHOBRIDGE_TTS_REF_TEXT": str(d / "legacy.txt"),
-    }, wait="healthz"))
+    })
     assert body["default"] == "abc_voice_v1"
     assert [(v["id"], v["default"]) for v in body["voices"]] == [("abc_voice_v1", True)]

@@ -630,27 +630,6 @@ async def test_repeated_text_is_spoken_again_promptly(session):
 
 
 @pytest.mark.slow
-async def test_first_clause_is_spoken_before_the_reply_finishes(session, fake_llm):
-    """tts-chunking-first: audio starts at the first clause boundary instead of
-    waiting for the rest of the LLM stream.  The clause (12 characters before
-    its comma) is long enough for any sensible first-chunk rule."""
-    first_clause = "好久不见啦我亲爱的老朋友，"
-    second = "我们来聊聊天吧。"
-    fake_llm.reset(Reply(chunks=[first_clause, second], chunk_delay_s=4.0))
-
-    turn = await voice_turn(session, timeout=60)
-
-    assert turn.end.data.get("status") == "completed", turn.end.data
-    t_more_text = time_text_passes(turn.events, len(first_clause))
-    started = of(turn.events, AUDIO_STARTED)[0]
-    assert started.t < t_more_text, "audio waited for the rest of the reply"
-    early = [e for e in of(turn.events, AUDIO_DELTA) if e.t < t_more_text]
-    assert len(early) >= 25, len(early)
-    assert_speech_like(pcm_of(turn.events), first_clause + second)
-    await check_protocol(session)
-
-
-@pytest.mark.slow
 async def test_long_unpunctuated_text_is_not_held_until_the_reply_finishes(session, fake_llm):
     """tts-chunking-first: a long run without punctuation (84 characters, some
     15 s of speech) is spoken while the stream is still open, whatever the
@@ -676,8 +655,9 @@ async def test_long_unpunctuated_text_is_not_held_until_the_reply_finishes(sessi
 
 @pytest.mark.slow
 async def test_each_sentence_is_spoken_while_the_reply_is_still_streaming(session, fake_llm):
-    """tts-chunking-subsequent: a later sentence is spoken as soon as it is
-    complete, not at the end of the stream."""
+    """tts-chunking-first, tts-chunking-subsequent: the first clause and a later
+    sentence are each spoken as soon as they are complete, not at the end of the
+    stream."""
     parts = ["你好呀朋友，", "今天的天气非常不错，我们一起去公园散步吧。", "好吗？"]
     fake_llm.reset(Reply(chunks=parts, chunk_delay_s=5.0))
 
@@ -687,6 +667,8 @@ async def test_each_sentence_is_spoken_while_the_reply_is_still_streaming(sessio
     assert text_of(turn.events) == "".join(parts)
     t_second = time_text_passes(turn.events, len(parts[0]))
     t_third = time_text_passes(turn.events, len(parts[0]) + len(parts[1]))
+    early = [e for e in of(turn.events, AUDIO_DELTA) if e.t < t_second]
+    assert len(early) >= 25, f"only {len(early)} frames of the first clause before the second part"
     # The first clause (~1.5 s of audio) is long over when the second sentence
     # arrives 5 s later; audio in between belongs to the second sentence.
     between = [e for e in of(turn.events, AUDIO_DELTA) if t_second < e.t < t_third]

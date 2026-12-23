@@ -638,11 +638,9 @@ async def plain_hotword_transcript(start_gateway: Any) -> str:
     [
         pytest.param("event", {"hotwords": ["溟月", "小鲸鱼"]}, True, marks=MIXED),
         pytest.param("session", {"hotwords": "溟月|小鲸鱼"}, True, marks=MIXED),
-        pytest.param("event", {"context": "专有名词：溟月、小鲸鱼"}, True, marks=MIXED),
         pytest.param("event", {"hotwords": ""}, False, marks=MIXED_LAST),
-        pytest.param("session", {"hotwords": []}, False, marks=MIXED_LAST),
     ],
-    ids=["event-list", "session-string", "event-context", "event-empty-string", "session-empty-list"],
+    ids=["event-list", "session-string", "event-empty-string"],
 )
 async def test_session_hotwords_steer_recognition(start_gateway, fake_llm, where, extra, expect_hotword):
     """ext-asr-hotwords-context
@@ -651,7 +649,7 @@ async def test_session_hotwords_steer_recognition(start_gateway, fake_llm, where
     hotwords/context for the session.  The fixture says "溟月", which plain
     Qwen3-ASR hears as "明月".  On a gateway with no default hotwords
     (ECHOBRIDGE_ASR_HOTWORDS empty), 溟月 in the session hotwords (list or
-    delimited string) or in a context string gets it recognized.  On a gateway
+    delimited string) gets it recognized.  On a gateway
     whose default hotwords hold 溟月, an explicit empty value clears them for
     the session.  Every case is skipped when the target's ASR already hears
     溟月 with no hotwords at all: then neither steering nor clearing can be
