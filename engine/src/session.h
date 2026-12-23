@@ -196,7 +196,7 @@ struct GatewayContext {
     std::unique_ptr<AsrStream> asr_stream;      // loader (no early callback any more)
     std::unique_ptr<TtsWorker> tts;             // loader; started after the pins
     std::unique_ptr<Preempt> preempt;           // loader; null when PREEMPT=0; turn threads call generate()
-    std::unique_ptr<MemoryEngine> memory;       // loader; MemKernel v1.0.0 session (fault-isolated)
+    std::unique_ptr<MemoryEngine> memory;       // loader; MemKernel session (fault-isolated)
     std::atomic<bool> ready{false};
     std::atomic<bool> shutting_down{false};
     const std::chrono::steady_clock::time_point started_at;

@@ -931,7 +931,7 @@ void loader_main(eb::GatewayContext & gw) {
         gw.publish_status(st);
     }
 
-    // MemKernel v1.0.0: loaded AFTER ASR, TTS, and Preempt have each bound their per-backend CUDA
+    // MemKernel: loaded AFTER ASR, TTS, and Preempt have each bound their per-backend CUDA
     // stream priorities, so mk_session_set_gpu_priority(MK_GPU_PRIO_LOW) affects only MemKernel.
     // Fault-isolated: any failure is recorded in /readyz while voice dialog degrades to no-memory.
     if (stopping()) {

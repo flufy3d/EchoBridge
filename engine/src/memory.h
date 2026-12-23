@@ -1,6 +1,6 @@
 #pragma once
 
-// MemKernel v1.0.0 integration for EchoBridge (pure C11 ABI via include/memkernel.h).
+// MemKernel integration for EchoBridge (pure C11 ABI via include/memkernel.h).
 //
 // Hard dependency: EchoBridge always initializes MemKernel (no toggle, no multi-backend),
 // while isolating every mk_* error so voice conversations degrade cleanly to no-memory

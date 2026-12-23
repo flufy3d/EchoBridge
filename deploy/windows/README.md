@@ -2,7 +2,7 @@
 
 EchoBridge runs natively on Windows as a single C++/CUDA process
 (`echobridge-server.exe` + `memkernel.dll`) with Silero VAD, Qwen3-ASR Q8_0,
-Qwen3-TTS Q8_0, Qwen3-0.6B Preempt Q4_K_M, and MemKernel v1.0.0 (Qwen3-Embedding
+Qwen3-TTS Q8_0, Qwen3-0.6B Preempt Q4_K_M, and MemKernel (Qwen3-Embedding
 + Qwen3-Reranker Q8_0) resident in **~5.30 GB** whole-card VRAM on an RTX 3070
 8 GB (≥ 2.6 GiB free headroom), starting in **~9–12 s** with zero WSL overhead.
 

@@ -16,7 +16,7 @@ EchoBridge 为**单进程 C++/CUDA 引擎**，本地语音模型、MemKernel 长
                                           ├── Qwen3-ASR-0.6B Q8_0 (CUDA prio -5 / 0, 1202 MiB)
                                           ├── Qwen3-0.6B Preempt Q4_K_M (CUDA prio -4, 468 MiB)
                                           ├── Qwen3-TTS-0.6B Q8_0 (CUDA prio -3 / -2, 1252 MiB)
-                                          ├── MemKernel v1.0.0 Q8_0 (CUDA prio LOW + pause/resume, 1702 MiB)
+                                          ├── MemKernel Q8_0 (CUDA prio LOW + pause/resume, 1702 MiB)
                                           └── Cloud LLM Client (OpenSSL 3 / HTTPS SSE)
 ```
 
@@ -83,7 +83,7 @@ cmake -S ~/src/llama.cpp -B ~/src/llama.cpp/build -G Ninja \
   -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TOOLS=ON
 cmake --build ~/src/llama.cpp/build --target llama mtmd ggml ggml-cuda ggml-cpu ggml-base -j$(nproc)
 
-# 2. 编译 MemKernel v1.0.0（必须指向同一份 llama.cpp）
+# 2. 编译 MemKernel（必须指向同一份 llama.cpp）
 cmake -S ~/src/MemKernel/cpp -B ~/build/memkernel -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DLLAMA_CPP_DIR=~/src/llama.cpp -DLLAMA_CPP_BUILD_DIR=~/src/llama.cpp/build

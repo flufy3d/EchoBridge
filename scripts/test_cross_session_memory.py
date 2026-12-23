@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-session voice memory acceptance test for EchoBridge + MemKernel v1.0.0.
+"""Cross-session voice memory acceptance test for EchoBridge + MemKernel.
 
 End-to-end real voice pipeline across a real server process restart:
   1. Synthesizes 16 kHz Mandarin speech WAVs (cached) using EchoBridge's own TTS.

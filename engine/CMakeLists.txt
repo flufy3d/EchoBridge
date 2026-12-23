@@ -63,7 +63,7 @@ target_include_directories(llama_fork SYSTEM INTERFACE "${LLAMA_CPP_DIR}/vendor"
 target_link_libraries(llama_fork INTERFACE
     ${EB_LIB_mtmd} ${EB_LIB_llama} ${EB_LIB_ggml} ${EB_LIB_ggml-cpu} ${EB_LIB_ggml-base})
 
-# MemKernel v1.0.0 C11 shared library (linked against the exact same llama.cpp build above)
+# MemKernel C11 shared library (linked against the exact same llama.cpp build above)
 if(NOT "${EB_MK_DIR_RESOLVED}" STREQUAL "${MEMKERNEL_BUILD_DIR}")
     unset(EB_LIB_memkernel CACHE)
     set(EB_MK_DIR_RESOLVED "${MEMKERNEL_BUILD_DIR}" CACHE INTERNAL "directory EB_LIB_memkernel came from")

@@ -1,6 +1,6 @@
-# EchoBridge × MemKernel v1.0.0 集成与实测记录
+# EchoBridge × MemKernel 集成与实测记录
 
-本文档记录 EchoBridge C++ 引擎集成 MemKernel v1.0.0（纯 C11 ABI `include/memkernel.h`）的架构约定、各阶段实测数据与已知事项。
+本文档记录 EchoBridge C++ 引擎集成 MemKernel（纯 C11 ABI `include/memkernel.h`）的架构约定、各阶段实测数据与已知事项。当前版本为 **v1.2.1**（见第 8 节）；第 2–7 节的数据是在 v1.0.0 上测得的。
 
 ---
 
@@ -176,4 +176,20 @@
    - **现象**：(a) `mk_ops.cpp` 中 `sleep_style` 固定 `max_tokens = 96`，若写路径模型默认开启思考（如未设 `reasoning_effort="none"` 的 OpenCode Go `deepseek-v4.1-flash`），96 token 会全部耗在推理链里导致 `finish_reason="length"` 且风格摘要永久为空；(b) `extract_hard_literals()` 的 `\b\d{3,}\b` 规则对中文语音 ASR 偏严——若 ASR 转写为汉字数字（如「五四三二一」）而 LLM 规范化为阿拉伯数字（`54321`），`check_hard_literal_provenance()` 会误判为幻觉而整条丢弃。
    - **建议**：(a) 在 `docs/c_api.md` 明确提示对支持推理的模型配置 `reasoning_effort="none"`，或将 `sleep_style` 的 `max_tokens` 适当放宽；(b) `check_hard_literal_provenance()` 对中文数字读法（零一二三四五六七八九十百千）与阿拉伯数字做等价匹配。
 
+---
 
+## 8. 升级到 v1.2.1（2026-12-23）
+
+- **改动范围**：MemKernel v1.0.0 → v1.2.1（tag `v1.2.1`，`ae02efb`）只新增 C API，已有函数签名和结构体不变；`llama.cpp` 仍为 `1ca68f57c`。EchoBridge 的记忆逻辑没有改动，已有的 `memory.npz` 直接可用。
+- **第 7 节的 5 条建议均已在 v1.1.0 中解决**：会话级 `pressure` / `verify_invariants`、`mk_session_flush()`、写入错误计数且不再阻断保存、`-DMK_BUILD_PYTHON=OFF`、中文数字等价匹配与更大的风格摘要 token 上限。
+- **行为变化**：抽取结果不是合法 JSON 时，现在计入 `echobridge_memkernel_write_llm_errors_total`（以前静默丢失）。
+- **JSON 模式**：EchoBridge 固定用 `json_schema_mode="strict"`，在 OpenCode Go 上正常。DeepSeek 官方 API 不支持 strict；若把 `ECHOBRIDGE_LLM_URL` 改为官方地址，需要先把它改成 `json_object`。
+
+| 验证项（RTX 3070，Windows） | 结果 |
+|---|---|
+| MemKernel `test_capi` | 通过，快照哈希与官方文档一致 |
+| 用新 DLL 读取线上 `memory.npz` | 通过，不变量正常 |
+| `--memory-check write-persist`（保存、重启召回、坏档恢复） | 通过 |
+| 跨会话语音记忆（真实 LLM） | 首轮 7/8；失败的 1 题是上游 HTTP 429，单独补测后答对 |
+| 协议黑盒测试（单进程，278 项） | 277 passed, 1 skipped, 0 failed，23 分 27 秒 |
+| 协议黑盒测试（默认双进程，279 项） | 278 passed, 1 skipped, 0 failed，9 分 28 秒 |
